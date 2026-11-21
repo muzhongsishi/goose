@@ -2322,6 +2322,51 @@
     mergeCloudMails(role);
   }
 
+  // 确保角色拥有能量助力(SuperCharge)常驻Buff
+  function ensureRoleSuperCharge(role) {
+    if (!role || !role.boards) return;
+    var b1 = (role.boards.get && role.boards.get(1)) || role.boards[1];
+    if (!b1) return;
+    if (!b1.buff || !(b1.buff instanceof Map)) {
+      b1.buff = new Map();
+    }
+    // 永久远期时间戳 (100年后)
+    var permanentEndAt = Date.now() + 100 * 365 * 86400 * 1000;
+    var scBuff = b1.buff.get(1); // 1 = config.BoardBuffType.SuperCharge
+    if (!scBuff) {
+      // 默认初始档位：1倍 (sCurMul=1), 最大3档(sMul=3, 对应4倍), extraEndAt=0
+      var defaultData = "sCurMul+1+1\nsMul+1+3\nsReward+1+0";
+      b1.buff.set(1, {
+        id: 1,
+        buffType: 1,
+        createdAt: Date.now(),
+        endAt: permanentEndAt,
+        data: defaultData
+      });
+      console.log('[mock-network] 成功初始化能量助力常驻Buff (BoardBuffType.SuperCharge)');
+    } else {
+      // 如果已有，确保其不过期，且最大倍率为 3 (最高4倍)
+      scBuff.endAt = permanentEndAt;
+      if (!scBuff.data || typeof scBuff.data !== 'string') {
+        scBuff.data = "sCurMul+1+1\nsMul+1+3\nsReward+1+0";
+      } else {
+        if (!scBuff.data.includes('sMul+1+3')) {
+          if (scBuff.data.includes('sMul+1+')) {
+            scBuff.data = scBuff.data.replace(/sMul\+1\+\d+/, 'sMul+1+3');
+          } else {
+            scBuff.data += '\nsMul+1+3';
+          }
+        }
+      }
+    }
+    // 免除引导锁屏
+    if (role.guideOnce instanceof Map) {
+      role.guideOnce.set("SuperChargeLv1", 1);
+      role.guideOnce.set("SuperChargeLv2", 1);
+      role.guideOnce.set("SuperChargeLv3", 1);
+    }
+  }
+
   // ===== 阶段五：通行证系统与竞赛/排行榜核心业务支持 =====
 
   function ensureRolePass(role) {
@@ -3442,6 +3487,7 @@
       ensureRoleEnergyPass(role);
       ensureRoleWeightRace(role);
       ensureRoleGymSprint(role);
+      ensureRoleSuperCharge(role);
       if (b1 && b1.bag) {
         if (!b1.bag.size) b1.bag.size = 8;
         if (!(b1.bag.items instanceof Map)) b1.bag.items = new Map();
@@ -3697,6 +3743,7 @@
     ensureRoleEnergyPass(role);
     ensureRoleWeightRace(role);
     ensureRoleGymSprint(role);
+    ensureRoleSuperCharge(role);
     // 新档播种(客户端按 unlock 过滤,教程期未解锁不可见,不影响引导);
     //有存档时等 rolelogin 恢复后再种(restoreSavedRole/loadOrderConfig 负责),
     //不在"恢复前窗口"碰 role
@@ -5303,15 +5350,30 @@
       }
 
       // ===== 阶段六：完备拓展业务 RPC 与通用安全兜底 =====
-      // 1. 双倍体力充能开关
+      // 1. 能量助力切档 (原版 SuperCharge.switch)
       if (currentRole && gcmd === 'supercharge_switch') {
-        var isSuper = !(currentRole._isSuperChargeOn || false);
-        currentRole._isSuperChargeOn = isSuper;
-        console.log('[mock-network] 切换双倍充能状态 supercharge_switch:', isSuper);
+        var params = (t && (t.params || t.data)) || t || {};
+        var mul = Number(params.multiplier) || 1;
+        mul = Math.max(1, Math.min(3, mul));
+        ensureRoleSuperCharge(currentRole);
+        var b1 = (currentRole.boards && currentRole.boards.get && currentRole.boards.get(1)) || currentRole.boards[1];
+        if (b1 && b1.buff && b1.buff.get(1)) {
+          var scBuff = b1.buff.get(1);
+          if (scBuff.data && typeof scBuff.data === 'string') {
+            if (scBuff.data.includes('sCurMul+1+')) {
+              scBuff.data = scBuff.data.replace(/sCurMul\+1\+\d+/, 'sCurMul+1+' + mul);
+            } else {
+              scBuff.data = 'sCurMul+1+' + mul + '\n' + scBuff.data;
+            }
+          } else {
+            scBuff.data = 'sCurMul+1+' + mul + '\nsMul+1+3\nsReward+1+0';
+          }
+        }
+        console.log('[mock-network] 能量助力切换档位 supercharge_switch -> multiplier:', mul);
         return Promise.resolve({
           code: 0,
-          getData: function () { return { isSuper: isSuper, role: currentRole }; },
-          rawData: { code: 0, isSuper: isSuper }
+          getData: function () { return { multiplier: mul, code: 0 }; },
+          rawData: { code: 0, multiplier: mul }
         }).then(function (r) { scheduleSave(); return r; });
       }
 
@@ -6930,8 +6992,218 @@
       return true;
     }
 
+    // 专属保障：【能量助力】(SuperCharge) 棋盘 HUD 常驻与无缝切档交互
+    function applySuperChargeHooks() {
+      // 1. 配置表门槛清除 (energyLimit -> 0, condition -> [])
+      if (window.config && window.config.SuperChargeLevel) {
+        try {
+          if (window.config.SuperChargeLevel.list) {
+            window.config.SuperChargeLevel.list.forEach(function (item) {
+              item.energyLimit = 0;
+              item.condition = [];
+            });
+          }
+          if (window.config.SuperChargeLevel.map) {
+            window.config.SuperChargeLevel.map.forEach(function (item) {
+              item.energyLimit = 0;
+              item.condition = [];
+            });
+          }
+          if (window.config.SuperChargeLevel.sheetMap) {
+            window.config.SuperChargeLevel.sheetMap.forEach(function (map) {
+              if (map && map.forEach) {
+                map.forEach(function (item) {
+                  item.energyLimit = 0;
+                  item.condition = [];
+                });
+              }
+            });
+          }
+        } catch (e) {}
+      }
+
+      if (typeof cc === 'undefined' || !cc.js || !cc.js.getClassByName) return false;
+
+      var hudCls = cc.js.getClassByName('SuperChargeHudView');
+      var winCls = cc.js.getClassByName('SuperChargeWindow');
+
+      if (!hudCls || !hudCls.prototype) return false;
+
+      if (!hudCls.prototype.__scHudHooked) {
+        hudCls.prototype.__scHudHooked = true;
+
+        // 拦截 show / hide：在棋盘常驻期间防止被原版生命周期错误隐藏
+        hudCls.prototype.show = function () {
+          this.node.scale = 1;
+        };
+        hudCls.prototype.hide = function () {
+          if (this.handler && this.handler.isOn) {
+            this.node.scale = 1;
+            return;
+          }
+          this.node.scale = 0;
+        };
+
+        // 拦截 update：保活常驻显示与黄金位置 (紧贴体力条右侧)
+        var origUpdate = hudCls.prototype.update;
+        hudCls.prototype.update = function (dt) {
+          if (origUpdate) origUpdate.call(this, dt);
+          if (this.handler && this.handler.isOn) {
+            if (this.node.scale !== 1) {
+              this.node.scale = 1;
+            }
+            if (this.node.x !== 288 || this.node.y !== -48) {
+              this.node.x = 288;
+              this.node.y = -48;
+              this.node.zIndex = 9999;
+            }
+            // 隐藏倒计时与调试标签，完整呈现原版精致的 lv1/lv2/lv3 能量图标
+            if (this.labelCountDown && this.labelCountDown.node && this.labelCountDown.node.active) {
+              this.labelCountDown.node.active = false;
+            }
+            if (this.labelDebug && this.labelDebug.node && this.labelDebug.node.active) {
+              this.labelDebug.node.active = false;
+            }
+          }
+        };
+
+        // 拦截 render：常驻显示当前档位，隐藏冗余的超长倒计时文字
+        var origRender = hudCls.prototype.render;
+        hudCls.prototype.render = function (e) {
+          if (origRender) origRender.call(this, e);
+          if (this.handler && this.handler.isOn) {
+            if (this.tagViewContainer) {
+              this.tagViewContainer.tag = "Lv" + this.handler.curMultiplier;
+            }
+            if (this.labelCountDown && this.labelCountDown.node) {
+              this.labelCountDown.node.active = false;
+            }
+            this.show();
+          }
+        };
+
+        // 拦截 onScreenOpen：切入棋盘时自动保证小图标常驻展示，切出棋盘才隐藏
+        hudCls.prototype.onScreenOpen = function (e) {
+          if (e && window.Ci && e.screenType === window.Ci.MergeScreen) {
+            if (this.handler && this.handler.isOn) {
+              this.show();
+              this.render(false);
+            }
+          } else {
+            this.node.scale = 0;
+          }
+        };
+
+        // 拦截 onEnable：组件激活时刷新一次
+        var origOnEnable = hudCls.prototype.onEnable;
+        hudCls.prototype.onEnable = function () {
+          if (origOnEnable) origOnEnable.call(this);
+          if (this.handler && this.handler.isOn) {
+            this.show();
+            this.render(false);
+          }
+        };
+
+        // 保存原版 onClick（内部可直接访问原版闭包 l3.showWindow(CC.SuperChargeWindow)）
+        var origOnClick = hudCls.prototype.onClick;
+
+        // 快速切档
+        hudCls.prototype.fastSwitch = function () {
+          if (this.handler) {
+            this.handler.switch();
+            if (typeof this.handler.sync === 'function') {
+              this.handler.sync();
+            }
+            if (window.Vu && window.Vu.fireSfx && window.xu && window.xu.Button) {
+              window.Vu.fireSfx(window.xu.Button.DefaultClick);
+            }
+          }
+        };
+
+        // 呼出官方大弹窗
+        hudCls.prototype.openWindow = function () {
+          if (origOnClick) {
+            return origOnClick.call(this);
+          }
+          return Promise.resolve();
+        };
+
+        // 默认点击：快速循环切档并同步
+        hudCls.prototype.onClick = function () {
+          this.fastSwitch();
+          return Promise.resolve();
+        };
+
+        // 为节点增加长按监听 (>380ms 呼出官方原版弹窗)
+        var origOnLoad = hudCls.prototype.onLoad;
+        hudCls.prototype.onLoad = function () {
+          if (origOnLoad) origOnLoad.call(this);
+          var self = this;
+          if (this.handler && this.handler.isOn) {
+            this.show();
+            this.render(false);
+          }
+          var pressTimer = null;
+          var longPressed = false;
+          this.node.on(cc.Node.EventType.TOUCH_START, function () {
+            longPressed = false;
+            pressTimer = setTimeout(function () {
+              longPressed = true;
+              self.openWindow();
+            }, 380);
+          });
+          this.node.on(cc.Node.EventType.TOUCH_CANCEL, function () {
+            if (pressTimer) { clearTimeout(pressTimer); pressTimer = null; }
+          });
+          this.node.on(cc.Node.EventType.TOUCH_END, function () {
+            if (pressTimer) { clearTimeout(pressTimer); pressTimer = null; }
+          });
+        };
+
+        console.log('[mock-network] SuperChargeHudView 原型与快速切档挂载成功！');
+      }
+
+      // SuperChargeWindow 官方弹窗优化：在常驻模式下隐藏倒计时
+      if (winCls && winCls.prototype && !winCls.prototype.__scWinHooked) {
+        winCls.prototype.__scWinHooked = true;
+        var origWinRender = winCls.prototype.render;
+        winCls.prototype.render = function () {
+          if (origWinRender) origWinRender.call(this);
+          if (this.labelCountdown && this.labelCountdown.node) {
+            this.labelCountdown.node.active = false;
+          }
+        };
+      }
+
+      // Handler 原型安全保障：防卡屏引导与全等级解锁
+      try {
+        if (window.o3 && window.o3.Board && typeof window.o3.Board.getBuffHandler === 'function') {
+          var scHandler = window.o3.Board.getBuffHandler(1);
+          if (scHandler && scHandler.__proto__ && !scHandler.__proto__.__scHandlerHooked) {
+            scHandler.__proto__.__scHandlerHooked = true;
+            scHandler.__proto__.mayTip = function () {
+              return Promise.resolve();
+            };
+          }
+        }
+      } catch (e) {}
+
+      return true;
+    }
+
     // 独立持续轮询，确保业务脚本加载完毕后必定挂载
     (function () {
+      var scAttempts = 0;
+      var scTimer = setInterval(function () {
+        scAttempts++;
+        if (applySuperChargeHooks()) {
+          clearInterval(scTimer);
+        }
+        if (scAttempts >= 120) {
+          clearInterval(scTimer);
+        }
+      }, 300);
+
       var gmAttempts = 0;
       var gmTimer = setInterval(function () {
         gmAttempts++;

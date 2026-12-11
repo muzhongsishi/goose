@@ -837,7 +837,8 @@
      'element', 'elementMultiOrderPool', 'Config', 'Shop', 'Goose', 'Bag', 'launcherBagConfig',
      'weekTask', 'weekProgressReward', 'weekTaskActivity',
      'PassAct', 'PassTask', 'energypassConfig', 'energepassInfo', 'weightRace', 'gymSprint', 'gymSprintTask',
-     'PBPassInfo', 'PBPassGift', 'PBPassReward'].forEach(function (name) {
+     'PBPassInfo', 'PBPassGift', 'PBPassReward',
+     'masterMatch', 'masterMatchDrawerTemplate', 'masterMatchOrderSlot', 'masterMatchRankReward'].forEach(function (name) {
       fetch('/config/table/' + name + '.json').then(function (r) { return r.json(); }).then(function (d) {
         TABLES[name] = d;
         if (name === 'Build') buildIndex();
@@ -2367,6 +2368,334 @@
     }
   }
 
+  // ===== 大厨挑战赛 / 大师赛 (MasterMatch) 无限终局模式 =====
+  var MASTER_MATCH_AID = 95001;
+  var _mmDemandPoolCache = null;
+
+  function buildMasterMatchDemandPools() {
+    if (_mmDemandPoolCache) return _mmDemandPoolCache;
+    var pools = { easy: [], mid: [], rare: [], hard: [] };
+    if (ORDER_CONFIG && COOK_INDEX && COOK_INDEX.elem) {
+      for (var oid in ORDER_CONFIG) {
+        var o = ORDER_CONFIG[oid];
+        if (!o || !o.demand) continue;
+        var series = Number(o.orderSeries || 0);
+        if (series < 250 || series > 496) continue;
+        var totalCoin = 0;
+        var valid = true;
+        var demObj = {};
+        for (var eidStr in o.demand) {
+          var eid = Number(eidStr);
+          var cnt = Number(o.demand[eidStr]) || 1;
+          var ec = COOK_INDEX.elem[eid];
+          if (!ec || cnt <= 0) { valid = false; break; }
+          totalCoin += (Number(ec.orderCoin) || 5) * cnt;
+          demObj[eid] = cnt;
+        }
+        if (!valid || Object.keys(demObj).length === 0) continue;
+        var entry = { demand: demObj, coin: totalCoin };
+        if (totalCoin <= 60) pools.easy.push(entry);
+        else if (totalCoin <= 180) pools.mid.push(entry);
+        else if (totalCoin <= 350) pools.rare.push(entry);
+        else pools.hard.push(entry);
+      }
+    }
+    if (pools.easy.length === 0) pools.easy.push({ demand: { 1002202: 1 }, coin: 12 }, { demand: { 1001203: 1 }, coin: 20 });
+    if (pools.mid.length === 0) pools.mid.push({ demand: { 2023036: 1 }, coin: 95 }, { demand: { 2003007: 1 }, coin: 142 });
+    if (pools.rare.length === 0) pools.rare.push({ demand: { 2005010: 1 }, coin: 162 }, { demand: { 2003007: 1, 2008008: 1 }, coin: 220 });
+    if (pools.hard.length === 0) pools.hard = pools.rare.slice();
+    // 仅当订单配置已就绪时缓存
+    if (ORDER_CONFIG && COOK_INDEX && COOK_INDEX.elem && Object.keys(COOK_INDEX.elem).length > 50) {
+      _mmDemandPoolCache = pools;
+    }
+    return pools;
+  }
+
+  function pickMasterMatchDemand(tag, usedSig) {
+    var pools = buildMasterMatchDemandPools();
+    var t = String(tag || '').toLowerCase();
+    var bucket = pools.mid;
+    if (t.indexOf('easy') === 0) bucket = pools.easy;
+    else if (t.indexOf('rare') === 0) bucket = pools.rare;
+    else if (t.indexOf('hard') === 0 || t.indexOf('super') === 0) bucket = pools.hard;
+    if (!bucket || bucket.length === 0) bucket = pools.mid;
+    var chosen = null;
+    for (var attempt = 0; attempt < 12; attempt++) {
+      var cand = bucket[Math.floor(Math.random() * bucket.length)];
+      var sig = JSON.stringify(cand.demand);
+      if (!usedSig[sig]) {
+        usedSig[sig] = true;
+        chosen = cand;
+        break;
+      }
+    }
+    if (!chosen) chosen = bucket[Math.floor(Math.random() * bucket.length)];
+    var m = new Map();
+    for (var k in chosen.demand) {
+      m.set(Number(k), Number(chosen.demand[k]));
+    }
+    return m;
+  }
+
+  function getMasterMatchSlotBatches(drawerTplId) {
+    var tplMap = TABLES.masterMatchDrawerTemplate && TABLES.masterMatchDrawerTemplate.mm1;
+    var slotMap = TABLES.masterMatchOrderSlot && TABLES.masterMatchOrderSlot.mm1;
+    var tpl = tplMap && tplMap[drawerTplId];
+    var slotId = (tpl && tpl.orderSlotId) || 'slot_11';
+    var slot = slotMap && slotMap[slotId];
+    if (slot && Array.isArray(slot.unitBatches) && slot.unitBatches.length > 0) {
+      return slot.unitBatches;
+    }
+    return ['super1,easy1,rare1,mid1', 'easy1,rare1,hard1'];
+  }
+
+  function buildMasterMatchOrdersForDrawer(drawerTplId, completedDrawerCount) {
+    var batches = getMasterMatchSlotBatches(drawerTplId);
+    var orders = new Map();
+    var usedSig = {};
+    var seq = 0;
+    var baseId = (Number(completedDrawerCount) || 0) * 10;
+    for (var bIdx = 0; bIdx < batches.length; bIdx++) {
+      var tags = String(batches[bIdx] || '').split(',').map(function (s) { return s.trim(); }).filter(Boolean);
+      for (var tIdx = 0; tIdx < tags.length; tIdx++) {
+        seq++;
+        var oid = baseId + seq;
+        var demandMap = pickMasterMatchDemand(tags[tIdx], usedSig);
+        orders.set(oid, {
+          id: oid,
+          orderId: oid,
+          demand: demandMap,
+          elements: new Map(),
+          unlock: [],
+          rewards: new Map(),
+          rewarded: false,
+          state: bIdx === 0 ? 2 : 0, // 2 = ir.running, 0 = ir.prepare
+          endTime: 0,
+          pauseTime: 0
+        });
+      }
+    }
+    return orders;
+  }
+
+  function coerceMasterMatchOrder(rawOrd) {
+    if (!rawOrd) return rawOrd;
+    if (!(rawOrd.demand instanceof Map)) {
+      var dm = new Map();
+      if (rawOrd.demand && typeof rawOrd.demand === 'object') {
+        Object.keys(rawOrd.demand).forEach(function (k) { dm.set(Number(k), Number(rawOrd.demand[k])); });
+      }
+      rawOrd.demand = dm;
+    }
+    if (!(rawOrd.elements instanceof Map)) rawOrd.elements = new Map();
+    if (!(rawOrd.rewards instanceof Map)) rawOrd.rewards = new Map();
+    if (!Array.isArray(rawOrd.unlock)) rawOrd.unlock = [];
+    return rawOrd;
+  }
+
+  function ensureRoleMasterMatch(role) {
+    if (!role) return;
+    var clientSec = (window.d3 && window.d3.serverTime) ? Math.floor(window.d3.serverTime / 1000) : Math.floor(Date.now() / 1000);
+    var nowSec = Math.max(clientSec, Math.floor(Date.now() / 1000));
+    var safeBeginAt = 1700000000;
+    var safeEndAt = nowSec + 86400 * 365;
+    if (!role.globalActivity || !(role.globalActivity instanceof Map)) role.globalActivity = new Map();
+    var act = role.globalActivity.get(MASTER_MATCH_AID);
+    if (!act || typeof act.isBegin !== 'function' || Number(act.beginAt || 0) > clientSec || Number(act.endAt || 0) <= clientSec + 3600) {
+      role.globalActivity.set(MASTER_MATCH_AID, createGlobalActivityItem({
+        id: MASTER_MATCH_AID,
+        typeId: 'masterMatch',
+        content: 'mm1',
+        beginAt: safeBeginAt,
+        endAt: safeEndAt,
+        prepareEndAt: safeBeginAt,
+        priceDeadAt: safeEndAt + 86400 * 7
+      }));
+    }
+    if (!role.masterMatch || !(role.masterMatch instanceof Map)) role.masterMatch = new Map();
+    var mmData = role.masterMatch.get(MASTER_MATCH_AID);
+    if (mmData) {
+      if (!(mmData.orders instanceof Map)) {
+        mmData.orders = buildMasterMatchOrdersForDrawer(mmData.curDrawer || 'drawer_1', mmData.completedDrawerCount || 0);
+      } else {
+        mmData.orders.forEach(function (ord) { coerceMasterMatchOrder(ord); });
+      }
+    } else {
+      // 若玩家已通关全部 496 主线抽屉，登录阶段直接预初始化大师赛，确保首页 initActivities 立即识别
+      var b1 = role.boards && role.boards.get && role.boards.get(1);
+      if (b1 && Number(b1.orderDrawerEndId || 0) >= 496) {
+        initRoleMasterMatchData(role, MASTER_MATCH_AID);
+      }
+    }
+  }
+
+  function initRoleMasterMatchData(role, aid) {
+    if (!role) return null;
+    if (!role.masterMatch || !(role.masterMatch instanceof Map)) role.masterMatch = new Map();
+    aid = Number(aid) || MASTER_MATCH_AID;
+    var mmData = role.masterMatch.get(aid);
+    if (!mmData) {
+      mmData = {
+        groupId: 1,
+        point: 0,
+        curDrawer: 'drawer_1',
+        completedDrawerCount: 0,
+        unlockedBatch: 0,
+        claimedRankReward: false,
+        orders: buildMasterMatchOrdersForDrawer('drawer_1', 0)
+      };
+      role.masterMatch.set(aid, mmData);
+      console.log('[mock-mastermatch] 初始化大师赛无限模式数据, aid=' + aid + ', drawer=drawer_1');
+    }
+    return mmData;
+  }
+
+  function getMasterMatchRankBots(myPoint) {
+    var baseScores = [220, 480, 760, 1150, 1680, 2400, 3200];
+    var names = ['米其林胖鹅', '甜品大厨鹅', '烤鸭师傅鹅', '咖啡拉花鹅', '海鲜料理鹅', '夜市烧烤鹅', '美食街评委'];
+    var list = baseScores.map(function (s, i) {
+      return { roleId: 9001 + i, score: s, info: { nickname: names[i], avatarUrl: '', frameId: 0, wearBadgeId: 0 } };
+    });
+    return list;
+  }
+
+  function buildMasterMatchRankResponse(role, aid) {
+    var mmData = (role.masterMatch && role.masterMatch.get(Number(aid) || MASTER_MATCH_AID)) || { point: 0 };
+    var myScore = Number(mmData.point || 0);
+    var myEntry = {
+      roleId: Number(role.id || 1),
+      score: myScore,
+      isMe: true,
+      info: { nickname: (role.userInfo && role.userInfo.name) || role.nickname || '店长', avatarUrl: '', frameId: 0, wearBadgeId: 0 }
+    };
+    var all = getMasterMatchRankBots(myScore).concat([myEntry]);
+    all.sort(function (a, b) {
+      if (b.score !== a.score) return b.score - a.score;
+      return a.isMe ? -1 : 1;
+    });
+    var meObj = null;
+    var ranks = all.map(function (it, idx) {
+      var row = { rank: idx + 1, score: it.score, roleId: it.roleId, info: it.info };
+      if (it.isMe) meObj = row;
+      return row;
+    });
+    return { me: meObj, ranks: ranks, list: ranks };
+  }
+
+  function applyMasterMatchCompleteOrder(role, params) {
+    if (!role || !role.masterMatch) return { ok: false };
+    var aid = Number(params && params.aid) || MASTER_MATCH_AID;
+    var mmData = role.masterMatch.get(aid);
+    if (!mmData || !(mmData.orders instanceof Map)) return { ok: false };
+    var orderId = Number(params && params.orderId);
+    var ord = mmData.orders.get(orderId);
+    if (!ord) {
+      mmData.orders.forEach(function (v) {
+        if (!ord && v && (Number(v.id) === orderId || Number(v.orderId) === orderId)) ord = v;
+      });
+    }
+    if (!ord) return { ok: false };
+
+    if (!ord.rewarded) {
+      var coinGain = 0;
+      if (ord.demand instanceof Map) {
+        ord.demand.forEach(function (cnt, eid) {
+          var elc = COOK_INDEX && COOK_INDEX.elem && COOK_INDEX.elem[Number(eid)];
+          coinGain += ((elc && Number(elc.orderCoin)) || 10) * Number(cnt || 1);
+        });
+      }
+      if (coinGain > 0) {
+        role.coin = (role.coin || 0) + coinGain;
+      }
+      var mmConf = TABLES.masterMatch && TABLES.masterMatch.mm1;
+      var coinToPoint = (mmConf && Number(mmConf.coinToPoint)) || 1;
+      var pointGain = Math.max(1, Math.ceil(coinGain / coinToPoint));
+      mmData.point = (mmData.point || 0) + pointGain;
+      ord.rewarded = true;
+      ord.state = 3; // ir.complete
+      trackWeekTaskProgress(role, 6, 1);
+      addPassPoints(role, 10);
+      addEnergyPassPoints(role, 10);
+      console.log('[mock-mastermatch] 完成大师赛订单:', orderId, '+Coin:', coinGain, '+Point:', pointGain, '总分:', mmData.point);
+    }
+
+    // 检查当前批次是否全部完成，解锁下一批次订单
+    var batches = getMasterMatchSlotBatches(mmData.curDrawer || 'drawer_1');
+    var sortedOrders = Array.from(mmData.orders.values()).sort(function (a, b) { return a.orderId - b.orderId; });
+    var offset = 0;
+    var batchSlices = [];
+    for (var b = 0; b < batches.length; b++) {
+      var cntInBatch = String(batches[b] || '').split(',').filter(function (s) { return !!s.trim(); }).length;
+      batchSlices.push(sortedOrders.slice(offset, offset + cntInBatch));
+      offset += cntInBatch;
+    }
+    var curB = Number(mmData.unlockedBatch || 0);
+    while (curB < batchSlices.length && batchSlices[curB].length > 0 && batchSlices[curB].every(function (o) { return !!o.rewarded; })) {
+      curB++;
+      if (curB < batchSlices.length) {
+        mmData.unlockedBatch = curB;
+        batchSlices[curB].forEach(function (o) {
+          if (!o.rewarded) o.state = 2; // ir.running
+        });
+        console.log('[mock-mastermatch] 解锁大师赛下一批次 orders batch=' + curB);
+      } else {
+        break;
+      }
+    }
+    return { ok: true };
+  }
+
+  function applyMasterMatchClaimDrawerReward(role, params) {
+    if (!role || !role.masterMatch) return { rewards: [] };
+    var aid = Number(params && params.aid) || MASTER_MATCH_AID;
+    var mmData = role.masterMatch.get(aid);
+    if (!mmData) return { rewards: [] };
+    var curDrawer = mmData.curDrawer || 'drawer_1';
+    var tplMap = TABLES.masterMatchDrawerTemplate && TABLES.masterMatchDrawerTemplate.mm1;
+    var tpl = tplMap && tplMap[curDrawer];
+    var rewards = tpl ? parseRewardMap(tpl.reward) : [
+      { itemType: 7, itemId: 5003001, value: 1 },
+      { itemType: 4, itemId: 0, value: 50 }
+    ];
+    grantCurrency(role, rewards);
+    grantChannelElements(role, rewards, 'mastermatch_drawer');
+    mmData.completedDrawerCount = (mmData.completedDrawerCount || 0) + 1;
+    mmData.curDrawer = (tpl && tpl.nextId) || 'drawer_1';
+    mmData.unlockedBatch = 0;
+    mmData.orders = buildMasterMatchOrdersForDrawer(mmData.curDrawer, mmData.completedDrawerCount);
+    trackWeekTaskProgress(role, 5, 1);
+    addPassPoints(role, 30);
+    addEnergyPassPoints(role, 30);
+    console.log('[mock-mastermatch] 领取第 ' + mmData.completedDrawerCount + ' 轮大师赛礼盒，进入下一轮:', mmData.curDrawer);
+    return { rewards: rewards };
+  }
+
+  function applyMasterMatchClaimRankReward(role, params) {
+    if (!role || !role.masterMatch) return { rewards: [] };
+    var aid = Number(params && params.aid) || MASTER_MATCH_AID;
+    var mmData = role.masterMatch.get(aid);
+    if (!mmData || mmData.claimedRankReward) return { rewards: [] };
+    var rankInfo = buildMasterMatchRankResponse(role, aid);
+    var myRank = (rankInfo.me && rankInfo.me.rank) || 1;
+    var rrMap = TABLES.masterMatchRankReward && TABLES.masterMatchRankReward.mm1;
+    var rewards = [];
+    if (rrMap) {
+      for (var k in rrMap) {
+        var r = rrMap[k];
+        if (r && r.min <= myRank && myRank <= r.max) {
+          rewards = parseRewardMap(r.reward);
+          break;
+        }
+      }
+    }
+    if (rewards.length === 0) rewards = [{ itemType: 2, itemId: 0, value: 25 }, { itemType: 4, itemId: 0, value: 100 }];
+    mmData.claimedRankReward = true;
+    grantCurrency(role, rewards);
+    grantChannelElements(role, rewards, 'mastermatch_rank');
+    console.log('[mock-mastermatch] 领取大师赛排名奖励 rank=' + myRank);
+    return { rewards: rewards };
+  }
+
   // ===== 阶段五：通行证系统与竞赛/排行榜核心业务支持 =====
 
   function ensureRolePass(role) {
@@ -3488,6 +3817,7 @@
       ensureRoleWeightRace(role);
       ensureRoleGymSprint(role);
       ensureRoleSuperCharge(role);
+      ensureRoleMasterMatch(role);
       if (b1 && b1.bag) {
         if (!b1.bag.size) b1.bag.size = 8;
         if (!(b1.bag.items instanceof Map)) b1.bag.items = new Map();
@@ -3744,6 +4074,7 @@
     ensureRoleWeightRace(role);
     ensureRoleGymSprint(role);
     ensureRoleSuperCharge(role);
+    ensureRoleMasterMatch(role);
     // 新档播种(客户端按 unlock 过滤,教程期未解锁不可见,不影响引导);
     //有存档时等 rolelogin 恢复后再种(restoreSavedRole/loadOrderConfig 负责),
     //不在"恢复前窗口"碰 role
@@ -4950,6 +5281,15 @@
       }
 
       if (currentRole && gcmd === 'rank_current') {
+        var rParams = (t && t.params) || {};
+        if (rParams.typeId === 'masterMatch' || Number(rParams.aid) === MASTER_MATCH_AID) {
+          var mmRankRes = buildMasterMatchRankResponse(currentRole, rParams.aid);
+          return Promise.resolve({
+            code: 0,
+            getData: function () { return { me: mmRankRes.me, list: mmRankRes.list }; },
+            rawData: { code: 0 }
+          });
+        }
         var myScoreVal = 888;
         var meObj = { rank: 1, info: { nickname: currentRole.nickname || "店长", score: myScoreVal, avatarUrl: "" } };
         return Promise.resolve({
@@ -4969,6 +5309,15 @@
       }
 
       if (currentRole && gcmd === 'rank_actget') {
+        var rActParams = (t && t.params) || {};
+        if (rActParams.typeId === 'masterMatch' || Number(rActParams.aid) === MASTER_MATCH_AID) {
+          var mmRankActRes = buildMasterMatchRankResponse(currentRole, rActParams.aid);
+          return Promise.resolve({
+            code: 0,
+            getData: function () { return { me: mmRankActRes.me, ranks: mmRankActRes.ranks }; },
+            rawData: { code: 0 }
+          });
+        }
         var myScoreVal = 888;
         var meObj = { rank: 1, info: { nickname: currentRole.nickname || "店长", score: myScoreVal, avatarUrl: "" } };
         return Promise.resolve({
@@ -5464,7 +5813,53 @@
         }).then(function (r) { scheduleSave(); return r; });
       }
 
-      // 8. 冲刺与对决玩法 (UpgradeRace, FireRank, OneVsOne, OpOGift, MasterMatch, Waterfall)
+      // 8. 冲刺与对决玩法 (MasterMatch 完整实装 + 其他占位)
+      if (currentRole && gcmd === 'game_setonce') {
+        var sParams = (t && t.params) || {};
+        var sAid = Number(sParams.aid);
+        var sNum = Number(sParams.num) || 0;
+        var sBit = Number(sParams.onceBit);
+        if (!isNaN(sAid) && sAid > 0) {
+          if (!(currentRole.activityOnceData instanceof Map)) currentRole.activityOnceData = new Map();
+          var arr = currentRole.activityOnceData.get(sAid) || [];
+          arr[sNum] = (arr[sNum] || 0) | (isNaN(sBit) ? 1 : (1 << 0));
+          currentRole.activityOnceData.set(sAid, arr);
+        }
+        return Promise.resolve({
+          code: 0,
+          getData: function () { return { role: currentRole }; },
+          rawData: { code: 0 }
+        }).then(function (r) { scheduleSave(); return r; });
+      }
+
+      if (currentRole && gcmd === 'activity_completeorder') {
+        var acoParams = (t && t.params) || {};
+        applyMasterMatchCompleteOrder(currentRole, acoParams);
+        return Promise.resolve({
+          code: 0,
+          getData: function () { return { role: currentRole, rewards: [], rank: 0 }; },
+          rawData: { code: 0 }
+        }).then(function (r) { scheduleSave(); return r; });
+      }
+
+      if (currentRole && gcmd === 'mastermatch_claimdrawerreward') {
+        var mdrRes = applyMasterMatchClaimDrawerReward(currentRole, t && t.params);
+        return Promise.resolve({
+          code: 0,
+          getData: function () { return { role: currentRole, rewards: mdrRes.rewards || [], rank: 0 }; },
+          rawData: { code: 0 }
+        }).then(function (r) { scheduleSave(); return r; });
+      }
+
+      if (currentRole && gcmd === 'mastermatch_claimrankreward') {
+        var mrrRes = applyMasterMatchClaimRankReward(currentRole, t && t.params);
+        return Promise.resolve({
+          code: 0,
+          getData: function () { return { role: currentRole, rewards: mrrRes.rewards || [], rank: 0 }; },
+          rawData: { code: 0 }
+        }).then(function (r) { scheduleSave(); return r; });
+      }
+
       if (currentRole && (
         gcmd.startsWith('upgraderace_') ||
         gcmd.startsWith('firerank_') ||
@@ -5487,6 +5882,20 @@
       }
 
       // 9. 公共系统与配置 (Common)
+      if (currentRole && gcmd === 'common_tryinit') {
+        var cParams = (t && t.params) || {};
+        var cAid = Number(cParams.aid) || 0;
+        var gAct = currentRole.globalActivity && currentRole.globalActivity.get && currentRole.globalActivity.get(cAid);
+        if (cAid === MASTER_MATCH_AID || (gAct && gAct.typeId === 'masterMatch')) {
+          initRoleMasterMatchData(currentRole, cAid || MASTER_MATCH_AID);
+        }
+        return Promise.resolve({
+          code: 0,
+          getData: function () { return { success: true, role: currentRole }; },
+          rawData: { code: 0 }
+        }).then(function (r) { scheduleSave(); return r; });
+      }
+
       if (currentRole && gcmd.startsWith('common_')) {
         return Promise.resolve({
           code: 0,

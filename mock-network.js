@@ -669,6 +669,7 @@
   function loadOrderConfig() {
     fetch('/config/orders.json').then(function (r) { return r.json(); }).then(function (d) {
       ORDER_CONFIG = d;
+      patchRuntimeOrderExtensions();
       // 配置可能晚于 rolelogin 到手:补一次播种(幂等,已有活订单时不动);
       //有存档且尚未恢复时跳过——那是客户端 reset 出的空壳 role,不碰也不触发落盘
       var role = window._user_mgr_ && window._user_mgr_.role;
@@ -845,6 +846,7 @@
         if (name === 'Shop') ensureRoleShop(window._user_mgr_ && window._user_mgr_.role); // 表迟到也补
         if (name === 'weekTaskActivity' && d && d.wt1) d.wt1.unlock = []; // 开放周任务测试
         if (name === 'element') patchRuntimeElementConfigs();
+        if (name === 'OrderSeries') patchRuntimeOrderExtensions();
         buildCookIndex(); // 幂等,三表齐才出结果
       }).catch(function (e) {
         console.error('[mock-build] 配置表加载失败 ' + name + ':', e && e.message);
@@ -2521,9 +2523,9 @@
         mmData.orders.forEach(function (ord) { coerceMasterMatchOrder(ord); });
       }
     } else {
-      // 若玩家已通关全部 496 主线抽屉，登录阶段直接预初始化大师赛，确保首页 initActivities 立即识别
+      // 若玩家已通关全部 1000 主线抽屉(第 999 天)，登录阶段直接预初始化大师赛，确保首页 initActivities 立即识别
       var b1 = role.boards && role.boards.get && role.boards.get(1);
-      if (b1 && Number(b1.orderDrawerEndId || 0) >= 496) {
+      if (b1 && Number(b1.orderDrawerEndId || 0) >= 1000) {
         initRoleMasterMatchData(role, MASTER_MATCH_AID);
       }
     }
@@ -3525,6 +3527,58 @@
       return true;
     } catch (e) {
       console.warn('[mock-element] 运行时配置热补丁异常:', e && e.message);
+      return false;
+    }
+  }
+
+  var _orderExtPatched = false;
+  function patchRuntimeOrderExtensions() {
+    if (_orderExtPatched) return true;
+    try {
+      if (typeof window === 'undefined' || !window.config) return false;
+      var osCls = window.config.OrderSeries;
+      var oCls = window.config.Order;
+      if (!osCls || !osCls.map || osCls.map.size === 0 || !oCls || !oCls.map || oCls.map.size === 0) return false;
+      if (!TABLES.OrderSeries || !TABLES.OrderSeries.Main || !ORDER_CONFIG) return false;
+
+      var extSeries = {};
+      var addedSeries = 0;
+      var osMain = TABLES.OrderSeries.Main;
+      for (var sidStr in osMain) {
+        var sid = Number(sidStr);
+        if (sid > 496 && !osCls.map.has(sid)) {
+          extSeries[sidStr] = osMain[sidStr];
+          addedSeries++;
+        }
+      }
+      if (addedSeries > 0) {
+        osCls.decode({ Main: extSeries }, true);
+      }
+
+      var extOrders = {};
+      var addedOrders = 0;
+      for (var oidStr in ORDER_CONFIG) {
+        var oid = Number(oidStr);
+        if (oid > 496999 && !oCls.map.has(oid)) {
+          extOrders[oidStr] = ORDER_CONFIG[oidStr];
+          addedOrders++;
+        }
+      }
+      if (addedOrders > 0) {
+        oCls.decode({ Main: extOrders }, true);
+      }
+
+      _orderExtPatched = true;
+      if (typeof window !== 'undefined' && window.w && window.g) {
+        try {
+          window.w.emit(window.g.OrderListRefresh);
+          window.w.emit(window.g.DrawerRefresh);
+        } catch (e) {}
+      }
+      console.log('[mock-order] 运行时成功续写第496~999天主线配置: +' + addedSeries + ' 轮抽屉, +' + addedOrders + ' 条订单 (当前总天数轮次: ' + osCls.list.length + ')');
+      return true;
+    } catch (e) {
+      console.warn('[mock-order] 运行时续写主线配置异常:', e && e.message);
       return false;
     }
   }
@@ -5887,6 +5941,15 @@
         var cAid = Number(cParams.aid) || 0;
         var gAct = currentRole.globalActivity && currentRole.globalActivity.get && currentRole.globalActivity.get(cAid);
         if (cAid === MASTER_MATCH_AID || (gAct && gAct.typeId === 'masterMatch')) {
+          var mb1 = getBoardFor(currentRole, 1);
+          if (!mb1 || Number(mb1.orderDrawerEndId || 0) < 1000) {
+            return Promise.resolve({
+              code: 0,
+              getData: function () { return { success: false, role: currentRole }; },
+              rawData: { code: 0 }
+            });
+          }
+          ensureRoleMasterMatch(currentRole);
           initRoleMasterMatchData(currentRole, cAid || MASTER_MATCH_AID);
         }
         return Promise.resolve({
@@ -5915,6 +5978,7 @@
       // 存档注入点:客户端登录(reset 清空 role 后)请求 rolelogin 时,
       //把本地存档还魂进 currentRole,随响应交还给客户端 —— 恢复时机唯一且正确
       if (currentRole && /rolelogin/.test(t && t.cmd || '')) {
+        patchRuntimeOrderExtensions();
         restoreSavedRole(currentRole);
         ensureRoleBoxes(currentRole);
         ensureRoleWeekTask(currentRole);
@@ -5970,7 +6034,13 @@
     // ===== 订单系统:加载原版订单配置 + 调试钩子 =====
     loadOrderConfig();
     loadGameTables();
-    // 定时巡检，确保客户端 config.Element 加载完成后立即热补丁发射器售价
+    // 定时巡检，确保客户端 config.Element 与续写 Order/OrderSeries 加载完成后立即热补丁
+    var orderPatchTimer = setInterval(function () {
+      if (patchRuntimeOrderExtensions()) {
+        clearInterval(orderPatchTimer);
+      }
+    }, 100);
+    setTimeout(function () { clearInterval(orderPatchTimer); }, 30000);
     var patchTimer = setInterval(function () {
       if (patchRuntimeElementConfigs()) {
         clearInterval(patchTimer);

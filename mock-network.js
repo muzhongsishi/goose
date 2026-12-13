@@ -1461,6 +1461,19 @@
     var drawerId = Number(params && params.drawerId);
     var conf = lookupSeries(drawerId);
     var rewards = conf ? parseRewardMap(conf.reward) : [];
+    if (conf && conf.reward) {
+      ensureRoleLauncherBag(role);
+      for (var rk in conf.reward) {
+        var lm = /^launcherBag(\d+)$/.exec(rk);
+        if (lm) {
+          var lElemId = Number(lm[1]);
+          if (lElemId > 0 && !role.launcherBag.handbook.has(lElemId)) {
+            role.launcherBag.handbook.set(lElemId, false);
+            console.log('[mock-launcherbag] 抽屉 ' + drawerId + ' 通关解锁满级发射器槽位:', lElemId);
+          }
+        }
+      }
+    }
     if (board && board.orderDrawerNeedReward instanceof Map) board.orderDrawerNeedReward.delete(drawerId);
     grantCurrency(role, rewards);
     grantChannelElements(role, rewards, 'drawer');
@@ -1916,6 +1929,13 @@
     return resCells;
   }
 
+  // 12 大地区特色菜系满级发射器储物箱官方解锁映射 (OrderSeries.id -> elemId)
+  var LAUNCHER_BAG_UNLOCK_MAP = [
+    [121, 1008106], [151, 1009106], [181, 1010106], [216, 1011106],
+    [251, 1011506], [286, 1011806], [321, 1012106], [356, 1012406],
+    [391, 1012706], [426, 1013006], [461, 1013306], [496, 1013606]
+  ];
+
   // ===== 阶段二：常规背包与发射器仓库业务支持 =====
   function ensureRoleLauncherBag(role) {
     if (!role) return;
@@ -1924,6 +1944,50 @@
     }
     if (!(role.launcherBag.handbook instanceof Map)) role.launcherBag.handbook = new Map();
     if (!(role.launcherBag.items instanceof Map)) role.launcherBag.items = new Map();
+
+    // 根据主棋盘已通关抽屉进度 (orderDrawerEndId)，自动回填所有应解锁的满级发射器槽位
+    var b1 = role.boards && role.boards.get && role.boards.get(1);
+    var endDrawer = Number((b1 && b1.orderDrawerEndId) || 0);
+    // 也兼容已进入后续天但 orderDrawerEndId 未即时步进的情况：看 ordered 最大抽屉
+    if (b1 && b1.ordered instanceof Map && b1.ordered.size > 0) {
+      b1.ordered.forEach(function (_, oid) {
+        var s = Math.floor(Number(oid) / 1000);
+        if (s > endDrawer && (!b1.orderDrawerNeedReward || !b1.orderDrawerNeedReward.has(s))) {
+          // 只要已经完成到 s 之后的天，前面的必然已经打完
+          if (s - 1 > endDrawer) endDrawer = s - 1;
+        }
+      });
+    }
+    var unlockedPairs = LAUNCHER_BAG_UNLOCK_MAP.slice();
+    if (TABLES && TABLES.OrderSeries && TABLES.OrderSeries.Main) {
+      for (var sidStr in TABLES.OrderSeries.Main) {
+        var ser = TABLES.OrderSeries.Main[sidStr];
+        if (ser && ser.reward) {
+          for (var rk in ser.reward) {
+            var lm = /^launcherBag(\d+)$/.exec(rk);
+            if (lm) {
+              var eid = Number(lm[1]);
+              if (eid > 0 && !unlockedPairs.some(function (p) { return p[1] === eid; })) {
+                unlockedPairs.push([Number(sidStr), eid]);
+              }
+            }
+          }
+        }
+      }
+    }
+    unlockedPairs.forEach(function (pair) {
+      if (endDrawer >= pair[0]) {
+        if (!role.launcherBag.handbook.has(pair[1])) {
+          role.launcherBag.handbook.set(pair[1], false);
+        }
+      }
+    });
+    // 若仓库内已有某物品，确保其图鉴标记存在
+    role.launcherBag.items.forEach(function (_, eid) {
+      if (!role.launcherBag.handbook.has(Number(eid))) {
+        role.launcherBag.handbook.set(Number(eid), true);
+      }
+    });
   }
 
   function applyBagBuy(role, params) {
@@ -3743,13 +3807,20 @@
     var b = getBoardFor(role);
     var launcherId = Number(params && params.launcherId);
     var idx = Number(params && params.index);
+    if (role.launcherBag.items.has(launcherId)) {
+      return { ok: false, error: '该满级发射器储物格已有物品' };
+    }
     var cell = null;
     if (b && b.cells && idx >= 0 && b.cells.has(idx)) {
-      cell = b.cells.get(idx);
-      b.cells.delete(idx);
-    } else if (b && b.bag && b.bag.items) {
+      var candidate = b.cells.get(idx);
+      if (candidate && Number(candidate.elementId) === launcherId) {
+        cell = candidate;
+        b.cells.delete(idx);
+      }
+    }
+    if (!cell && b && b.bag && b.bag.items) {
       b.bag.items.forEach(function(v, k) {
-        if (!cell && v && v.elementId === launcherId) {
+        if (!cell && v && Number(v.elementId) === launcherId) {
           cell = v;
           b.bag.items.delete(k);
         }

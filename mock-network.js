@@ -3314,8 +3314,8 @@
 
   // 2.1 Chess7 (ProgressBoard 7日轮换副棋盘)
   var CHESS7_AID = 90001;
-  var CHESS7_ANCHOR_SEC = 1797206400; // 2026-12-13 00:00:00 UTC 周期锚点
-  var CHESS7_CYCLE_THEMES = ['4', '1', '5', '2', '3']; // 每7天自动轮换五大主题 (优先体验58行迷雾大探索与各特色棋盘)
+  var CHESS7_ANCHOR_SEC = 1797206400; // 2026-12-14 00:00:00 UTC 周期锚点
+  var CHESS7_CYCLE_THEMES = ['4', '1', '5', '2', '3']; // 单轮5个7天(共35天): 跑完一轮后自然结束，不再无限循环
 
   function getChess7ClientNowSec() {
     var ct = (typeof window !== 'undefined' && window.d3 && window.d3.serverTime) ? Math.floor(window.d3.serverTime / 1000) : 0;
@@ -3327,12 +3327,27 @@
     var s = Number(nowSec) || getChess7ClientNowSec();
     var weekSec = 7 * 86400;
     var offset = s >= CHESS7_ANCHOR_SEC ? Math.floor((s - CHESS7_ANCHOR_SEC) / weekSec) : 0;
+    if (offset >= CHESS7_CYCLE_THEMES.length) {
+      var lastIdx = CHESS7_CYCLE_THEMES.length - 1;
+      var roundEndAt = CHESS7_ANCHOR_SEC + CHESS7_CYCLE_THEMES.length * weekSec;
+      var lastBeginAt = 1700000000 + lastIdx * weekSec;
+      return {
+        finished: true,
+        cycleIndex: CHESS7_CYCLE_THEMES.length,
+        themeId: CHESS7_CYCLE_THEMES[lastIdx],
+        beginAt: lastBeginAt,
+        endAt: roundEndAt,
+        prepareEndAt: lastBeginAt,
+        priceDeadAt: roundEndAt + 3600
+      };
+    }
     var beginAt = Math.min(s - 3600, CHESS7_ANCHOR_SEC + offset * weekSec);
     if (beginAt > s) beginAt = s - 3600;
     var endAt = CHESS7_ANCHOR_SEC + (offset + 1) * weekSec;
     if (endAt <= s + 3600) endAt = s + weekSec;
-    var themeId = CHESS7_CYCLE_THEMES[offset % CHESS7_CYCLE_THEMES.length] || '4';
+    var themeId = CHESS7_CYCLE_THEMES[offset] || '4';
     return {
+      finished: false,
       cycleIndex: offset,
       themeId: themeId,
       beginAt: Math.min(beginAt, 1700000000 + offset * weekSec), // 兼容本地 mock serverTime 时钟
@@ -3471,12 +3486,27 @@
   function ensureRoleChess7Board(role) {
     if (!role) return;
     if (!role.globalActivity || !(role.globalActivity instanceof Map)) role.globalActivity = new Map();
-    var win = getChess7CycleWindow();
+    var nowSec = getChess7ClientNowSec();
+    var win = getChess7CycleWindow(nowSec);
     var act = role.globalActivity.get(CHESS7_AID);
-    var cycleChanged = false;
+    if (win.finished) {
+      // 全5轮(35天)已全部轮换结束：不再开启下一轮，维持活动已结束状态
+      act = createGlobalActivityItem({
+        id: CHESS7_AID,
+        typeId: 'chessBoard7',
+        content: win.themeId,
+        beginAt: win.beginAt,
+        endAt: win.endAt,
+        prepareEndAt: win.prepareEndAt,
+        priceDeadAt: win.priceDeadAt
+      });
+      role.globalActivity.set(CHESS7_AID, act);
+      return;
+    }
 
-    if (!act || typeof act.isBegin !== 'function' || Number(act.endAt || 0) <= getChess7ClientNowSec() || Number(act.beginAt || 0) === 0) {
-      if (act && String(act.content || '') !== win.themeId && Number(act.beginAt || 0) > 0 && Number(act.endAt || 0) <= getChess7ClientNowSec()) {
+    var cycleChanged = false;
+    if (!act || typeof act.isBegin !== 'function' || Number(act.endAt || 0) <= nowSec || Number(act.beginAt || 0) === 0 || String(act.content || '') !== win.themeId) {
+      if (act && String(act.content || '') !== win.themeId && Number(act.beginAt || 0) > 0) {
         cycleChanged = true;
       }
       act = createGlobalActivityItem({
@@ -3526,6 +3556,7 @@
 
   function addChess7EnergyProgress(role, energySpent) {
     if (!role || !energySpent || energySpent <= 0) return;
+    if (getChess7CycleWindow().finished) return;
     ensureRoleChess7Board(role);
     var act = role.globalActivity && role.globalActivity.get(CHESS7_AID);
     var c7 = role.chess7 && role.chess7.get(CHESS7_AID);

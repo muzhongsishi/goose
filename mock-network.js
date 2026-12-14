@@ -107,7 +107,7 @@
           }
         }
         var o3Data = window.o3.Data;
-        if (o3Data && o3Data.cells instanceof Map && o3Data.cells.size >= 40 && !seen.has(o3Data)) {
+        if (o3Data && (o3Data.type === undefined || Number(o3Data.type) === 1) && (o3Data.id === undefined || Number(o3Data.id) === 1) && o3Data.cells instanceof Map && o3Data.cells.size >= 40 && !seen.has(o3Data)) {
           found.push(o3Data);
           seen.add(o3Data);
         }
@@ -118,7 +118,7 @@
       if (!o || depth > 3 || seen.has(o) || found.length >= 4) return;
       seen.add(o);
       try {
-        if (o.cells instanceof Map && o.cells.size >= 40) {
+        if (o.cells instanceof Map && o.cells.size >= 40 && (o.type === undefined || Number(o.type) === 1) && (o.id === undefined || Number(o.id) === 1)) {
           var vals = [];
           o.cells.forEach(function (v) { vals.push(v); });
           var withElem = vals.filter(function (v) { return v && v.elementId !== undefined; }).length;
@@ -228,54 +228,54 @@
     }
   }
 
-  // 获取客户端全局最权威的实时活体棋盘对象
+  // 获取客户端全局最权威的实时活体主棋盘对象 (严格校验 type === 1，绝不误把副棋盘当主棋盘！)
   function getAuthoritativeLiveBoard() {
     try {
-      // 优先级 1: window.o3.cacheBoards.get(1)（当前活跃棋盘缓存，包含所有拖拽与合成的最终结果）
+      // 优先级 1: window.o3.cacheBoards.get(1)（主棋盘活跃缓存）
       if (typeof window !== 'undefined' && window.o3 && window.o3.cacheBoards instanceof Map) {
         var cb = window.o3.cacheBoards.get(1);
-        if (cb && cb.cells instanceof Map && cb.cells.size >= 40) return cb;
+        if (cb && (cb.type === undefined || Number(cb.type) === 1) && cb.cells instanceof Map && cb.cells.size >= 40) return cb;
       }
-      // 优先级 2: window.o3.Data
-      if (typeof window !== 'undefined' && window.o3 && window.o3.Data && window.o3.Data.cells instanceof Map && window.o3.Data.cells.size >= 40) {
+      // 优先级 2: window.o3.Data（仅当当前挂载的就是主棋盘 type===1/id===1 时才可采信）
+      if (typeof window !== 'undefined' && window.o3 && window.o3.Data && (Number(window.o3.Data.type) === 1 || Number(window.o3.Data.id) === 1) && window.o3.Data.cells instanceof Map && window.o3.Data.cells.size >= 40) {
         return window.o3.Data;
       }
       // 优先级 3: window.d3.role.boards.get(1)
       if (typeof window !== 'undefined' && window.d3 && window.d3.role && window.d3.role.boards instanceof Map) {
         var db = window.d3.role.boards.get(1);
-        if (db && db.cells instanceof Map && db.cells.size >= 40) return db;
+        if (db && (db.type === undefined || Number(db.type) === 1) && db.cells instanceof Map && db.cells.size >= 40) return db;
       }
     } catch (e) {}
     return null;
   }
 
-  // 抓取并同步活体棋盘到 role.boards（绝不共享引用，保证纯净深拷贝）
+  // 抓取并同步活体棋盘到 role.boards（绝不共享引用，保证纯净深拷贝；主棋盘与副棋盘严格隔离同步）
   function syncRuntimeBoardsToRole(role) {
     try {
       if (!role || !(role.boards instanceof Map)) return false;
+      var syncedMain = false;
       var liveSource = getAuthoritativeLiveBoard();
-      if (!liveSource || !liveSource.cells || !(liveSource.cells instanceof Map) || liveSource.cells.size < 40) {
-        return false;
-      }
-
-      var rb = role.boards.get(1);
-      if (!rb) return false;
-
-      // 绝不直接对 rb.cells 执行 clear()，防止与 liveSource 同引用时瞬间抹杀棋盘！
-      // 先拷贝至临时 Map，数量达标后再安全替换
-      var newCells = new Map();
-      liveSource.cells.forEach(function (cVal, cKey) {
-        var clean = extractCleanCellData(cVal, cKey);
-        if (clean) {
-          newCells.set(Number(cKey), clean);
+      if (liveSource && liveSource.cells instanceof Map && liveSource.cells.size >= 40) {
+        var rb = role.boards.get(1);
+        if (rb) {
+          // 绝不直接对 rb.cells 执行 clear()，防止与 liveSource 同引用时瞬间抹杀棋盘！
+          // 先拷贝至临时 Map，数量达标后再安全替换
+          var newCells = new Map();
+          liveSource.cells.forEach(function (cVal, cKey) {
+            var clean = extractCleanCellData(cVal, cKey);
+            if (clean) {
+              newCells.set(Number(cKey), clean);
+            }
+          });
+          if (newCells.size >= 10) {
+            rb.cells = newCells;
+            syncedMain = true;
+          }
         }
-      });
-
-      if (newCells.size >= 10) {
-        rb.cells = newCells;
-      } else {
-        return false;
       }
+
+      if (syncedMain) {
+        var rb = role.boards.get(1);
 
       // 同步奖品通道 channel：双向合并，坚决不抹除任何一方未领取的物品！
       if (rb.channel instanceof Map && liveSource.channel instanceof Map) {
@@ -322,6 +322,54 @@
               rb.channel.forEach(function (cv, ck) { d3Board.channel.set(ck, cv); });
             }
           }
+        }
+      } catch (e) {}
+      }
+
+      // 同步所有副棋盘 (如 7日副棋盘 Progress1/Progress2) 的单元格与通道进度（与主棋盘完全解耦）
+      try {
+        if (window.o3) {
+          var c7Data = role.chess7 && role.chess7.get && role.chess7.get(90001);
+          var sideSources = [];
+          if (window.o3.cacheBoards instanceof Map) {
+            window.o3.cacheBoards.forEach(function (cb) {
+              if (cb && Number(cb.type) !== 1 && cb.cells instanceof Map) sideSources.push(cb);
+            });
+          }
+          if (window.o3.Data && Number(window.o3.Data.type) > 1 && window.o3.Data.cells instanceof Map && sideSources.indexOf(window.o3.Data) < 0) {
+            sideSources.push(window.o3.Data);
+          }
+          sideSources.forEach(function (cb) {
+            var targetId = Number(cb.id) || Number(cb.type);
+            var sideRb = role.boards.get(targetId);
+            if (!sideRb) {
+              role.boards.forEach(function (v) {
+                if (!sideRb && v && Number(v.type) === Number(cb.type)) sideRb = v;
+              });
+            }
+            if (sideRb) {
+              var sideCells = new Map();
+              cb.cells.forEach(function (cVal, cKey) {
+                var clean = extractCleanCellData(cVal, cKey);
+                if (clean) {
+                  sideCells.set(Number(cKey), clean);
+                  // 已解锁的新合成棋子自动录入副棋盘图鉴 handBook
+                  if (c7Data && c7Data.handBook instanceof Map && clean.elementId > 0 && Number(clean.state || 0) === 0) {
+                    if (!c7Data.handBook.has(clean.elementId)) {
+                      c7Data.handBook.set(clean.elementId, false);
+                    }
+                  }
+                }
+              });
+              if (sideCells.size > 0 || (sideRb.cells && sideRb.cells.size === 0)) {
+                sideRb.cells = sideCells;
+              }
+              if (cb.channel instanceof Map) {
+                sideRb.channel = new Map(cb.channel);
+              }
+              installBoardToJSON(sideRb);
+            }
+          });
         }
       } catch (e) {}
 
@@ -839,6 +887,8 @@
      'weekTask', 'weekProgressReward', 'weekTaskActivity',
      'PassAct', 'PassTask', 'energypassConfig', 'energepassInfo', 'weightRace', 'gymSprint', 'gymSprintTask',
      'PBPassInfo', 'PBPassGift', 'PBPassReward',
+     'Board', 'chessBoard7BasicInfo', 'chessBoard7BaseConf', 'chessBoard7ContentConf',
+     'chessBoard7EnergyTransConf', 'chessBoard7Progress', 'chessBoard7Theme', 'chessBoard7TransMap',
      'masterMatch', 'masterMatchDrawerTemplate', 'masterMatchOrderSlot', 'masterMatchRankReward'].forEach(function (name) {
       fetch('/config/table/' + name + '.json').then(function (r) { return r.json(); }).then(function (d) {
         TABLES[name] = d;
@@ -971,7 +1021,7 @@
             var cb = window.o3.cacheBoards.get(1);
             if (cb && targets.indexOf(cb) < 0) targets.push(cb);
           }
-          if (window.o3.Data && targets.indexOf(window.o3.Data) < 0) {
+          if (window.o3.Data && (Number(window.o3.Data.type) === 1 || Number(window.o3.Data.id) === 1) && targets.indexOf(window.o3.Data) < 0) {
             targets.push(window.o3.Data);
           }
         }
@@ -1308,39 +1358,46 @@
     var elemId = targetChannelItem.itemId || targetChannelItem.id;
     var delKey = targetKey != null ? targetKey : channelItemId;
 
-    // 2. 扣除或移出 channel
-    if (targetChannelItem.value > 1) {
-      targetChannelItem.value -= 1;
+    // 2. 扣除或移出 channel（写入全新克隆对象，防止与 o3.Data.channel 共享同一条目对象导致被客户端 take() 再次 -1）
+    var prevVal = Number(targetChannelItem.value || 1);
+    if (prevVal > 1) {
+      board.channel.set(delKey, Object.assign({}, targetChannelItem, { value: prevVal - 1 }));
     } else {
       board.channel.delete(delKey);
     }
 
-    // 同步从各运行时棋盘的 channel 中扣除
+    // 延迟至本轮同步调用栈结束后再对齐运行时棋盘 channel：
+    // 因为客户端 ChannelView.take() 在同步调 sendAsync(channelPut) 后紧接着会再执行一次 ChannelRemoveByBoardType；
+    // 若此处同步改小 o3.cacheBoards / o3.Data 的 value，会导致 take() 再次 -1（一按扣两个）。
     try {
       if (typeof window !== 'undefined') {
-        var rts = [];
-        if (window.o3) {
-          if (window.o3.cacheBoards instanceof Map) {
-            var cb = window.o3.cacheBoards.get(boardId);
-            if (cb) rts.push(cb);
-          }
-          if (window.o3.Data) rts.push(window.o3.Data);
-        }
-        if (window.d3 && window.d3.role && window.d3.role.boards) {
-          var db = window.d3.role.boards.get(boardId);
-          if (db) rts.push(db);
-        }
-        rts.forEach(function (rt) {
-          if (rt && rt.channel instanceof Map) {
-            var item = rt.channel.get(channelItemId) || rt.channel.get(delKey);
-            if (item) {
-              if (item.value > 1) item.value -= 1;
-              else {
-                rt.channel.delete(channelItemId);
-                rt.channel.delete(delKey);
-              }
+        var remainVal = (board.channel instanceof Map && board.channel.has(delKey)) ? Number(board.channel.get(delKey).value || 0) : 0;
+        Promise.resolve().then(function () {
+          try {
+            var rts = [];
+            var pushRt = function (rt) {
+              if (rt && rt !== board && rts.indexOf(rt) < 0) rts.push(rt);
+            };
+            if (window.o3) {
+              if (window.o3.cacheBoards instanceof Map) pushRt(window.o3.cacheBoards.get(boardId));
+              if (window.o3.Data && Number(window.o3.Data.id || window.o3.Data.type) === boardId) pushRt(window.o3.Data);
             }
-          }
+            if (window.d3 && window.d3.role && window.d3.role.boards) {
+              pushRt(window.d3.role.boards.get(boardId));
+            }
+            rts.forEach(function (rt) {
+              if (rt && rt.channel instanceof Map) {
+                var item = rt.channel.get(channelItemId) || rt.channel.get(delKey);
+                if (item && Number(item.value || 0) >= prevVal) {
+                  if (remainVal > 0) item.value = remainVal;
+                  else {
+                    rt.channel.delete(channelItemId);
+                    rt.channel.delete(delKey);
+                  }
+                }
+              }
+            });
+          } catch (e2) {}
         });
       }
     } catch (e) {}
@@ -1700,7 +1757,7 @@
     // 1. 优先从客户端运行时棋盘 (o3.GetBoardByType(1)) 读取客户端本地乐观选定的权威 recipeId
     try {
       if (window.o3 && window.o3.GetBoardByType) {
-        var rb = window.o3.GetBoardByType(1) || window.o3.Data;
+        var rb = window.o3.GetBoardByType(1) || (window.o3.Data && Number(window.o3.Data.type) === 1 ? window.o3.Data : null);
         var rCell = rb && rb.cells && rb.cells.get(Number(params && params.index));
         if (rCell && rCell.order && rCell.order.orderId > 0 && COOK_INDEX && COOK_INDEX.pool) {
           for (i = 0; i < COOK_INDEX.pool.length; i++) {
@@ -1728,7 +1785,7 @@
       var runtimeElements = null;
       try {
         if (window.o3 && window.o3.GetBoardByType) {
-          var rrb = window.o3.GetBoardByType(1) || window.o3.Data;
+          var rrb = window.o3.GetBoardByType(1) || (window.o3.Data && Number(window.o3.Data.type) === 1 ? window.o3.Data : null);
           var rrc = rrb && rrb.cells && rrb.cells.get(Number(params && params.index));
           if (rrc && rrc.order && rrc.order.elements instanceof Map && rrc.order.elements.size > 0) {
             runtimeElements = rrc.order.elements;
@@ -1761,7 +1818,7 @@
     // 运行时同步给活体单例，双向锁定
     try {
       if (window.o3 && window.o3.GetBoardByType) {
-        var mb = window.o3.GetBoardByType(1) || window.o3.Data;
+        var mb = window.o3.GetBoardByType(1) || (window.o3.Data && Number(window.o3.Data.type) === 1 ? window.o3.Data : null);
         var mc = mb && mb.cells && mb.cells.get(Number(params.index));
         if (mc && mc.order) {
           mc.order.id = recipe.id;
@@ -1827,7 +1884,7 @@
     if (!eid) {
       try {
         if (window.o3 && window.o3.GetBoardByType) {
-          var rb = window.o3.GetBoardByType(1) || window.o3.Data;
+          var rb = window.o3.GetBoardByType(1) || (window.o3.Data && Number(window.o3.Data.type) === 1 ? window.o3.Data : null);
           if (rb && rb.cells) {
             var rCook = rb.cells.get(cookwareIdx);
             if (rCook && rCook.order && rCook.order.elements instanceof Map) {
@@ -3255,36 +3312,339 @@
     }
   }
 
-  // 2.1 Chess7 (ProgressBoard 7日副棋盘)
+  // 2.1 Chess7 (ProgressBoard 7日轮换副棋盘)
+  var CHESS7_AID = 90001;
+  var CHESS7_ANCHOR_SEC = 1797206400; // 2026-12-13 00:00:00 UTC 周期锚点
+  var CHESS7_CYCLE_THEMES = ['4', '1', '5', '2', '3']; // 每7天自动轮换五大主题 (优先体验58行迷雾大探索与各特色棋盘)
+
+  function getChess7ClientNowSec() {
+    var ct = (typeof window !== 'undefined' && window.d3 && window.d3.serverTime) ? Math.floor(window.d3.serverTime / 1000) : 0;
+    var rt = Math.floor(Date.now() / 1000);
+    return Math.max(ct || rt, rt);
+  }
+
+  function getChess7CycleWindow(nowSec) {
+    var s = Number(nowSec) || getChess7ClientNowSec();
+    var weekSec = 7 * 86400;
+    var offset = s >= CHESS7_ANCHOR_SEC ? Math.floor((s - CHESS7_ANCHOR_SEC) / weekSec) : 0;
+    var beginAt = Math.min(s - 3600, CHESS7_ANCHOR_SEC + offset * weekSec);
+    if (beginAt > s) beginAt = s - 3600;
+    var endAt = CHESS7_ANCHOR_SEC + (offset + 1) * weekSec;
+    if (endAt <= s + 3600) endAt = s + weekSec;
+    var themeId = CHESS7_CYCLE_THEMES[offset % CHESS7_CYCLE_THEMES.length] || '4';
+    return {
+      cycleIndex: offset,
+      themeId: themeId,
+      beginAt: Math.min(beginAt, 1700000000 + offset * weekSec), // 兼容本地 mock serverTime 时钟
+      endAt: endAt,
+      prepareEndAt: Math.min(beginAt, 1700000000 + offset * weekSec),
+      priceDeadAt: endAt + 3600
+    };
+  }
+
+  function getChess7MetaByBasicId(basicId) {
+    var bMap = TABLES.chessBoard7BasicInfo || (window.config && window.config.ChessBoard7BasicInfo && window.config.ChessBoard7BasicInfo.map);
+    var cMap = TABLES.chessBoard7ContentConf || (window.config && window.config.ChessBoard7ContentConf && window.config.ChessBoard7ContentConf.map);
+    var baseMap = TABLES.chessBoard7BaseConf || (window.config && window.config.ChessBoard7BaseConf && window.config.ChessBoard7BaseConf.map);
+    var basic = null;
+    if (bMap) basic = bMap instanceof Map ? bMap.get(String(basicId)) : bMap[String(basicId)];
+    var contentId = (basic && basic.c_item_contentConf) || (String(basicId) === '4' || String(basicId) === '5' ? '4' : String(basicId));
+    var contentConf = null;
+    if (cMap) contentConf = cMap instanceof Map ? cMap.get(String(contentId)) : cMap[String(contentId)];
+    var boardType = (contentConf && Number(contentConf.board)) || ((String(contentId) === '4') ? 4 : 3);
+    var baseConfId = (contentConf && contentConf.c_item_baseConf) || (boardType === 4 ? 'progress2_4' : ('progress1_' + contentId));
+    var baseConf = null;
+    if (baseMap) baseConf = baseMap instanceof Map ? baseMap.get(String(baseConfId)) : baseMap[String(baseConfId)];
+    // Board.json 中 id=6 才是 Progress2 (58行迷雾), id=3/4/5 对应 Progress1 主题 1/2/3
+    var boardCfgId = boardType === 4 ? 6 : (String(basicId) === '2' ? 4 : (String(basicId) === '3' ? 5 : 3));
+    return {
+      basicId: String(basicId),
+      contentId: String(contentId),
+      boardType: boardType,
+      boardCfgId: boardCfgId,
+      progressId: (contentConf && String(contentConf.progressId)) || String(contentId),
+      baseConf: baseConf,
+      contentConf: contentConf
+    };
+  }
+
+  function buildChess7BoardFromConfig(role, basicId) {
+    var meta = getChess7MetaByBasicId(basicId);
+    var bTbl = TABLES.Board;
+    var cfg = bTbl && (bTbl[String(meta.boardCfgId)] || bTbl[meta.boardCfgId]);
+    if (!cfg && window.config && window.config.Board && window.config.Board.getById) {
+      cfg = window.config.Board.getById(meta.boardCfgId);
+    }
+    var rows = (cfg && Array.isArray(cfg.element)) ? cfg.element.length : (meta.boardType === 4 ? 58 : 8);
+    var cols = (cfg && Array.isArray(cfg.element) && cfg.element[0]) ? cfg.element[0].length : 6;
+    var cells = new Map();
+    if (cfg && Array.isArray(cfg.element)) {
+      for (var r = 0; r < rows; r++) {
+        var rowArr = cfg.element[r];
+        if (!Array.isArray(rowArr)) continue;
+        for (var c = 0; c < rowArr.length; c++) {
+          var parts = String(rowArr[c] || '0:0').split(':');
+          var eid = Number(parts[0]) || 0;
+          var st = Number(parts[1]) || 0;
+          if (eid > 0) {
+            var idx = r * cols + c + 1;
+            cells.set(idx, {
+              uUID: idx,
+              seed: 0,
+              index: idx,
+              elementId: eid,
+              state: st,
+              productType: 0,
+              bubbleEnd: 0,
+              deteriorateEnd: 0,
+              openEnd: 0,
+              pauseTime: 0,
+              endTime: 0,
+              processTime: 0,
+              skills: new Map(),
+              order: { id: 0, orderId: 0, demand: new Map(), elements: new Map(), unlock: [], rewards: new Map(), rewarded: false, state: 0, endTime: 0, pauseTime: 0 },
+              orderBegin: [],
+              hp: new Map(),
+              recovery: new Map(),
+              productCount: 0,
+              autoProductCount: 0,
+              extra: new Map(),
+              hiddenPocket: []
+            });
+          }
+        }
+      }
+    }
+    var starterElemId = (meta.baseConf && Number(meta.baseConf.transElement)) || (meta.boardType === 4 ? 201101 : 101101);
+    var channel = new Map();
+    channel.set(starterElemId, { itemType: 7, itemId: starterElemId, id: starterElemId, value: 4 });
+    var boardObj = {
+      id: meta.boardType,
+      boardId: meta.boardCfgId,
+      rId: Number(role && role.id) || 1,
+      activityId: CHESS7_AID,
+      gActId: CHESS7_AID,
+      incrementId: 500,
+      type: meta.boardType,
+      rows: rows,
+      cols: cols,
+      cellSize: 100,
+      cells: cells,
+      bag: { size: 0, extSize: 0, items: new Map() },
+      tutorialOrder: new Map(),
+      seriesInitOrder: new Map(),
+      deterioratedInit: new Map(),
+      energyEnd: 0,
+      freeSpeedUpTimes: 0,
+      freeRechargeTimes: 0,
+      freeSeries: new Map(),
+      channel: channel,
+      channelCells: new Map(),
+      orders: new Map(),
+      ordered: new Map(),
+      orderDrawerEndId: 0,
+      orderDrawerNeedReward: new Map(),
+      pins: [],
+      lastEnterAt: Date.now(),
+      stableRandom: new Map()
+    };
+    installBoardToJSON(boardObj);
+    return boardObj;
+  }
+
+  function ensureChess7SideBoard(role, basicId, forceReset) {
+    if (!role || !(role.boards instanceof Map)) return null;
+    var meta = getChess7MetaByBasicId(basicId);
+    var existing = role.boards.get(meta.boardType);
+    if (!existing || forceReset || Number(existing.boardId) !== meta.boardCfgId || !(existing.cells instanceof Map) || existing.cells.size === 0) {
+      // 清理另一种副棋盘旧类型残留，避免混淆
+      role.boards.delete(meta.boardType === 4 ? 3 : 4);
+      existing = buildChess7BoardFromConfig(role, basicId);
+      role.boards.set(meta.boardType, existing);
+      console.log('[mock-chess7] 已初始化 7日副棋盘: basicId=' + basicId + ', type=' + meta.boardType + ', boardCfgId=' + meta.boardCfgId + ', cells=' + existing.cells.size);
+    } else {
+      installBoardToJSON(existing);
+    }
+    return existing;
+  }
+
   function ensureRoleChess7Board(role) {
     if (!role) return;
     if (!role.globalActivity || !(role.globalActivity instanceof Map)) role.globalActivity = new Map();
-    var aid = 90001;
-    if (!role.globalActivity.has(aid)) {
-      role.globalActivity.set(aid, createGlobalActivityItem({
-        id: aid,
+    var win = getChess7CycleWindow();
+    var act = role.globalActivity.get(CHESS7_AID);
+    var cycleChanged = false;
+
+    if (!act || typeof act.isBegin !== 'function' || Number(act.endAt || 0) <= getChess7ClientNowSec() || Number(act.beginAt || 0) === 0) {
+      if (act && String(act.content || '') !== win.themeId && Number(act.beginAt || 0) > 0 && Number(act.endAt || 0) <= getChess7ClientNowSec()) {
+        cycleChanged = true;
+      }
+      act = createGlobalActivityItem({
+        id: CHESS7_AID,
         typeId: 'chessBoard7',
-        content: '1'
-      }));
+        content: win.themeId,
+        beginAt: win.beginAt,
+        endAt: win.endAt,
+        prepareEndAt: win.prepareEndAt,
+        priceDeadAt: win.priceDeadAt
+      });
+      role.globalActivity.set(CHESS7_AID, act);
     }
+
     if (!role.chess7 || !(role.chess7 instanceof Map)) role.chess7 = new Map();
-    var c7 = role.chess7.get(aid);
-    if (!c7) {
+    var c7 = role.chess7.get(CHESS7_AID);
+    var isLegacyStub = !c7 || !(c7.handBook instanceof Map) || !(c7.fogUnlockNum instanceof Map);
+    if (isLegacyStub || cycleChanged || (c7._cycleIndex !== undefined && c7._cycleIndex !== win.cycleIndex)) {
       c7 = {
-        progressBoardKey: 10,
-        unlockedFogs: [1],
-        claimedElements: [],
-        claimedSeries: [],
-        isWin: false,
-        winRewarded: false,
+        seed: 1,
+        _cycleIndex: win.cycleIndex,
+        handBook: new Map(),
+        seriesBook: new Map(),
+        winReward: false,
+        toTalConsumerEnergy: 0,
+        energyTransRule: '',
+        energyTransProgress: 0,
+        claimedEndReward: false,
+        progressBoardKey: 0, // 初始 0 把钥匙，跟随官方教程通过合成领取首把钥匙后顺畅解锁首个迷雾
+        fogUnlockNum: new Map(),
         progressBoardPass: {
+          passAid: 0,
+          activityID: '',
+          rewardTier: '',
           vipPurchased: false,
-          point: 0,
-          claimedRewards: []
+          freeRewarded: new Map(),
+          vipRewarded: new Map()
         }
       };
-      role.chess7.set(aid, c7);
+      role.chess7.set(CHESS7_AID, c7);
+      ensureChess7SideBoard(role, act.content, true);
+    } else {
+      if (!(c7.seriesBook instanceof Map)) c7.seriesBook = new Map();
+      ensureChess7SideBoard(role, act.content, false);
     }
+  }
+
+  function addChess7EnergyProgress(role, energySpent) {
+    if (!role || !energySpent || energySpent <= 0) return;
+    ensureRoleChess7Board(role);
+    var act = role.globalActivity && role.globalActivity.get(CHESS7_AID);
+    var c7 = role.chess7 && role.chess7.get(CHESS7_AID);
+    if (!act || !c7) return;
+    var meta = getChess7MetaByBasicId(act.content);
+    var interval = (meta.baseConf && Number(meta.baseConf.energyInterval)) || 35;
+    var transElem = (meta.baseConf && Number(meta.baseConf.transElement)) || (meta.boardType === 4 ? 201101 : 101101);
+    c7.toTalConsumerEnergy = (Number(c7.toTalConsumerEnergy) || 0) + Number(energySpent);
+    var curProg = (Number(c7.energyTransProgress) || 0) + Number(energySpent);
+    var drops = Math.floor(curProg / interval);
+    c7.energyTransProgress = curProg % interval;
+    if (drops > 0) {
+      var sideBoard = ensureChess7SideBoard(role, act.content, false);
+      if (sideBoard) {
+        if (!(sideBoard.channel instanceof Map)) sideBoard.channel = new Map();
+        var oldItem = sideBoard.channel.get(transElem);
+        if (oldItem) oldItem.value = (Number(oldItem.value) || 0) + drops;
+        else sideBoard.channel.set(transElem, { itemType: 7, itemId: transElem, id: transElem, value: drops });
+        console.log('[mock-chess7] 消耗体力转化副棋盘棋子: +' + drops + ' x ' + transElem + ', 累计消耗=' + c7.toTalConsumerEnergy);
+      }
+    }
+  }
+
+  function applyChess7FogUnlock(role, params) {
+    ensureRoleChess7Board(role);
+    var aid = Number(params && params.aid) || CHESS7_AID;
+    var fogId = Number(params && params.fogId) || 0;
+    var act = role.globalActivity && role.globalActivity.get(aid);
+    var c7 = role.chess7 && role.chess7.get(aid);
+    if (!c7 || !act || !fogId) return { ok: false, error: '迷雾信息无效' };
+    var fogConf = TABLES.BoardAreaLock && (TABLES.BoardAreaLock[fogId] || TABLES.BoardAreaLock[String(fogId)]);
+    var needKey = 1;
+    var haveKey = Number(c7.progressBoardKey || 0);
+    if (haveKey < needKey) {
+      return { ok: false, error: '钥匙数量不足' };
+    }
+    c7.progressBoardKey = haveKey - needKey;
+    if (!(c7.fogUnlockNum instanceof Map)) c7.fogUnlockNum = new Map();
+    c7.fogUnlockNum.set(fogId, (Number(c7.fogUnlockNum.get(fogId)) || 0) + 1);
+    var sideBoard = ensureChess7SideBoard(role, act.content, false);
+    var moveRows = (fogConf && Number(fogConf.moveRows)) || 0;
+    console.log('[mock-chess7] 解锁副棋盘迷雾 fogId=' + fogId + ', 剩余钥匙=' + c7.progressBoardKey);
+    return {
+      ok: true,
+      fogId: fogId,
+      moveRows: moveRows,
+      recycleStartRow: 0,
+      recycleRows: 0,
+      recycleCells: [],
+      board: sideBoard
+    };
+  }
+
+  function applyChess7ClaimElementReward(role, params) {
+    ensureRoleChess7Board(role);
+    var eleId = Number(params && params.eleId);
+    var act = role.globalActivity && role.globalActivity.get(CHESS7_AID);
+    var c7 = role.chess7 && role.chess7.get(CHESS7_AID);
+    if (!c7 || !act || !eleId) return { rewards: [] };
+    if (c7.handBook.get(eleId) === true) return { rewards: [] };
+    c7.handBook.set(eleId, true);
+    var meta = getChess7MetaByBasicId(act.content);
+    var pTbl = TABLES.chessBoard7Progress && TABLES.chessBoard7Progress[meta.progressId];
+    var row = null;
+    if (pTbl) {
+      for (var k in pTbl) {
+        if (pTbl[k] && Number(pTbl[k].elementId) === eleId) { row = pTbl[k]; break; }
+      }
+    }
+    var rewards = (row && row.reward) ? parseRewardMap(row.reward) : [{ itemType: 4, itemId: 0, value: 10 }];
+    grantCurrency(role, rewards);
+    grantChannelElements(role, rewards, 'chess7_element');
+    console.log('[mock-chess7] 领取副棋盘元素图鉴奖励 eleId=' + eleId, rewards);
+    return { rewards: rewards };
+  }
+
+  function applyChess7ClaimSeriesReward(role, params) {
+    ensureRoleChess7Board(role);
+    var aid = Number(params && params.aid) || CHESS7_AID;
+    var seriesId = String((params && params.seriesId) || '');
+    var act = role.globalActivity && role.globalActivity.get(aid);
+    var c7 = role.chess7 && role.chess7.get(aid);
+    if (!c7 || !act || !seriesId) return { rewards: [] };
+    if (c7.seriesBook.get(seriesId) === true) return { rewards: [] };
+    c7.seriesBook.set(seriesId, true);
+    var meta = getChess7MetaByBasicId(act.content);
+    var srMap = meta.contentConf && meta.contentConf.seriesRewards;
+    var rewards = (srMap && srMap[seriesId]) ? parseRewardMap(srMap[seriesId]) : [{ itemType: 4, itemId: 0, value: 50 }];
+    grantCurrency(role, rewards);
+    grantChannelElements(role, rewards, 'chess7_series');
+    console.log('[mock-chess7] 领取副棋盘系列集齐大奖 seriesId=' + seriesId, rewards);
+    return { rewards: rewards };
+  }
+
+  function applyChess7ClaimWinReward(role, params) {
+    ensureRoleChess7Board(role);
+    var aid = Number(params && params.aid) || CHESS7_AID;
+    var act = role.globalActivity && role.globalActivity.get(aid);
+    var c7 = role.chess7 && role.chess7.get(aid);
+    if (!c7 || !act || c7.winReward) return { rewards: [] };
+    c7.winReward = true;
+    var meta = getChess7MetaByBasicId(act.content);
+    var rewards = (meta.contentConf && meta.contentConf.winRewards) ? parseRewardMap(meta.contentConf.winRewards) : [{ itemType: 2, itemId: 0, value: 100 }];
+    if (rewards.length === 0) rewards = [{ itemType: 4, itemId: 0, value: 100 }];
+    grantCurrency(role, rewards);
+    grantChannelElements(role, rewards, 'chess7_win');
+    console.log('[mock-chess7] 领取副棋盘通关终极大奖!', rewards);
+    return { rewards: rewards };
+  }
+
+  function applyChess7ClaimEndReward(role, params) {
+    ensureRoleChess7Board(role);
+    var aid = Number(params && params.aid) || CHESS7_AID;
+    var c7 = role.chess7 && role.chess7.get(aid);
+    if (!c7 || c7.claimedEndReward) return { rewards: [] };
+    c7.claimedEndReward = true;
+    var rewards = [{ itemType: 4, itemId: 0, value: 50 }, { itemType: 2, itemId: 0, value: 20 }];
+    grantCurrency(role, rewards);
+    return { rewards: rewards };
   }
 
   // 2.2 DigTreasure (铁锹挖宝大冒险)
@@ -3672,13 +4032,14 @@
         }
       }
 
+      var sellBoardId = Number(params && (params.boardId || params.bId)) || 1;
       b.cells.delete(sIdx);
       try {
         if (typeof window !== 'undefined' && window.o3) {
-          if (window.o3.cacheBoards && window.o3.cacheBoards.get(1) && window.o3.cacheBoards.get(1).cells) {
-            window.o3.cacheBoards.get(1).cells.delete(sIdx);
+          if (window.o3.cacheBoards && window.o3.cacheBoards.get(sellBoardId) && window.o3.cacheBoards.get(sellBoardId).cells) {
+            window.o3.cacheBoards.get(sellBoardId).cells.delete(sIdx);
           }
-          if (window.o3.Data && window.o3.Data.cells) {
+          if (window.o3.Data && window.o3.Data.cells && Number(window.o3.Data.id || window.o3.Data.type) === sellBoardId) {
             window.o3.Data.cells.delete(sIdx);
           }
         }
@@ -3713,12 +4074,18 @@
     items.forEach(function (it) {
       if (it && it.cost) totalCost += Number(it.cost) || 0;
     });
+    if (totalCost === 0 && params && params.cost) {
+      totalCost = Number(params.cost) || 0;
+    }
 
     if (totalCost > 0 && role.energy != null) {
       if (typeof role.energy === 'object' && role.energy.value !== undefined) {
         role.energy.value = Math.max(0, Number(role.energy.value) - totalCost);
       } else {
         role.energy = Math.max(0, Number(role.energy) - totalCost);
+      }
+      if (!params || !params.boardId || Number(params.boardId) === 1) {
+        addChess7EnergyProgress(role, totalCost);
       }
     }
     trackWeekTaskProgress(role, 0, Math.max(1, items.length));
@@ -3737,13 +4104,53 @@
     return applyCellProduct(role, params);
   }
 
-  // 资源/元素收集 (金币、体力胶囊等)
+  function tryCollectChess7KeyAt(role, bId, cIdx, fallbackElemId) {
+    if (bId !== 3 && bId !== 4) return;
+    var ob = window.o3 && window.o3.cacheBoards && window.o3.cacheBoards.get(bId);
+    var rb = role.boards && role.boards.get(bId);
+    var c = (ob && ob.cells && ob.cells.get(cIdx)) || (rb && rb.cells && rb.cells.get(cIdx));
+    var eid = (c && (Number(c.elementId) || (c.mergeCellData && Number(c.mergeCellData.config && c.mergeCellData.config.id)))) || Number(fallbackElemId) || 0;
+    if (!eid) return;
+    var elc = (COOK_INDEX && COOK_INDEX.elem && COOK_INDEX.elem[eid]) || (window.config && window.config.Element && window.config.Element.getById && window.config.Element.getById(eid));
+    if (!elc) return;
+    var keyVal = 0;
+    var resMap = elc.getResource;
+    if (resMap && typeof resMap.get === 'function') {
+      keyVal = Number(resMap.get('ProgressBoardKey') || resMap.get('progressBoardKey') || 0);
+    } else if (resMap && (resMap.ProgressBoardKey || resMap.progressBoardKey)) {
+      keyVal = Number(resMap.ProgressBoardKey || resMap.progressBoardKey) || 0;
+    } else if (String(elc.type) === 'ProgressBoardKey') {
+      keyVal = Math.max(1, Number(elc.level) || 1);
+    }
+    if (keyVal > 0) {
+      ensureRoleChess7Board(role);
+      var c7 = role.chess7 && role.chess7.get(CHESS7_AID);
+      if (c7) {
+        c7.progressBoardKey = (Number(c7.progressBoardKey) || 0) + keyVal;
+        console.log('[mock-chess7] 收集副棋盘钥匙 +' + keyVal + ' (eleId=' + eid + '), 当前钥匙=' + c7.progressBoardKey);
+      }
+    }
+  }
+
+  // 资源/元素收集 (金币、体力胶囊、7日副棋盘钥匙等)
   function applyCellCollect(role, params) {
+    try {
+      var bId = Number(params && params.boardId) || 1;
+      var cIdx = Number(params && params.index);
+      tryCollectChess7KeyAt(role, bId, cIdx, params && (params.elementId || params.itemId));
+    } catch (e) {}
     syncRuntimeBoardsToRole(role);
     return { ok: true };
   }
 
   function applyMultipleCellCollect(role, params) {
+    try {
+      var bId = Number(params && params.boardId) || 1;
+      var idxs = (params && Array.isArray(params.indexes)) ? params.indexes : [];
+      idxs.forEach(function (cIdx) {
+        tryCollectChess7KeyAt(role, bId, Number(cIdx), 0);
+      });
+    } catch (e) {}
     syncRuntimeBoardsToRole(role);
     return { ok: true };
   }
@@ -3943,6 +4350,7 @@
       ensureRoleGymSprint(role);
       ensureRoleSuperCharge(role);
       ensureRoleMasterMatch(role);
+      ensureRoleChess7Board(role);
       if (b1 && b1.bag) {
         if (!b1.bag.size) b1.bag.size = 8;
         if (!(b1.bag.items instanceof Map)) b1.bag.items = new Map();
@@ -4200,6 +4608,7 @@
     ensureRoleGymSprint(role);
     ensureRoleSuperCharge(role);
     ensureRoleMasterMatch(role);
+    ensureRoleChess7Board(role);
     // 新档播种(客户端按 unlock 过滤,教程期未解锁不可见,不影响引导);
     //有存档时等 rolelogin 恢复后再种(restoreSavedRole/loadOrderConfig 负责),
     //不在"恢复前窗口"碰 role
@@ -4301,6 +4710,7 @@
     };
 
     // 3. 拦截 WebSocket 异步 RPC (game_rolelogin / game_enterboard / game_guidesave 等)
+    window.__mockSendAsync = function(t) { return Nu.sendAsync(t); };
     Nu.sendAsync = function(t) {
       console.log('[mock-network] sendAsync =>', t.cmd, t.params);
       var currentRole = (window._user_mgr_ && window._user_mgr_.role) || (Nu.connectOptions && Nu.connectOptions.root && Nu.connectOptions.root.role);
@@ -4325,6 +4735,11 @@
         saveNow();
         patchRuntimeElementConfigs();
         var bType = Number(t.params && t.params.boardType) || 1;
+        if (bType === 3 || bType === 4) {
+          ensureRoleChess7Board(currentRole);
+          var c7Act = currentRole.globalActivity && currentRole.globalActivity.get(CHESS7_AID);
+          ensureChess7SideBoard(currentRole, (c7Act && c7Act.content) || '4', false);
+        }
         var curBoard = currentRole.boards && currentRole.boards.get(bType);
         if (curBoard) installBoardToJSON(curBoard);
         return Promise.resolve({
@@ -5630,74 +6045,69 @@
 
       // ===== 第二部分: 副棋盘与周期性微型小游戏 RPC =====
 
-      // 2.1 Chess7 (7日副棋盘)
+      // 2.1 Chess7 (7日轮换副棋盘)
       if (currentRole && gcmd === 'chess7_fogunlock') {
-        ensureRoleChess7Board(currentRole);
-        var aid = Number(t.params && t.params.aid) || 90001;
-        var fogId = Number(t.params && t.params.fogId) || 1;
-        var c7 = currentRole.chess7.get(aid);
-        if (c7 && !c7.unlockedFogs.includes(fogId)) {
-          c7.unlockedFogs.push(fogId);
-          if (c7.progressBoardKey >= 2) c7.progressBoardKey -= 2;
-        }
+        var fuRes = applyChess7FogUnlock(currentRole, t.params);
+        var fuPayload = {
+          role: currentRole,
+          fogId: fuRes.fogId || 0,
+          moveRows: fuRes.moveRows || 0,
+          recycleStartRow: fuRes.recycleStartRow || 0,
+          recycleRows: fuRes.recycleRows || 0,
+          recycleCells: fuRes.recycleCells || []
+        };
         return Promise.resolve({
-          code: 0,
-          getData: function () { return { fogId: fogId, unlocked: true }; },
-          rawData: { code: 0 }
+          code: fuRes.ok ? 0 : 1,
+          error: fuRes.error || '',
+          getData: function () { return fuPayload; },
+          rawData: Object.assign({ code: fuRes.ok ? 0 : 1 }, fuPayload)
         }).then(function (r) { scheduleSave(); return r; });
       }
 
       if (currentRole && gcmd === 'chess7_claimelementreward') {
-        ensureRoleChess7Board(currentRole);
-        var eleId = Number(t.params && t.params.eleId) || 1;
-        var rewards = [{ itemType: 4, itemId: 0, value: 15 }];
-        grantChannelElements(currentRole, rewards, 'chess7_element');
+        var c7EleRewards = applyChess7ClaimElementReward(currentRole, t.params).rewards || [];
         return Promise.resolve({
           code: 0,
-          getData: function () { return { rewards: rewards }; },
+          getData: function () { return { role: currentRole, rewards: c7EleRewards, rank: 0 }; },
           rawData: { code: 0 }
         }).then(function (r) { scheduleSave(); return r; });
       }
 
       if (currentRole && gcmd === 'chess7_claimseriesreward') {
-        ensureRoleChess7Board(currentRole);
-        var rewards = [{ itemType: 2, itemId: 0, value: 50 }];
-        grantChannelElements(currentRole, rewards, 'chess7_series');
+        var c7SerRewards = applyChess7ClaimSeriesReward(currentRole, t.params).rewards || [];
         return Promise.resolve({
           code: 0,
-          getData: function () { return { rewards: rewards }; },
+          getData: function () { return { role: currentRole, rewards: c7SerRewards, rank: 0 }; },
           rawData: { code: 0 }
         }).then(function (r) { scheduleSave(); return r; });
       }
 
       if (currentRole && gcmd === 'chess7_claimwinreward') {
-        ensureRoleChess7Board(currentRole);
-        var rewards = [{ itemType: 2, itemId: 0, value: 200 }, { itemType: 4, itemId: 0, value: 100 }];
-        grantChannelElements(currentRole, rewards, 'chess7_win');
+        var c7WinRewards = applyChess7ClaimWinReward(currentRole, t.params).rewards || [];
         return Promise.resolve({
           code: 0,
-          getData: function () { return { rewards: rewards }; },
+          getData: function () { return { role: currentRole, rewards: c7WinRewards, rank: 0 }; },
           rawData: { code: 0 }
         }).then(function (r) { scheduleSave(); return r; });
       }
 
       if (currentRole && gcmd === 'chess7_claimendreward') {
-        ensureRoleChess7Board(currentRole);
-        var rewards = [{ itemType: 4, itemId: 0, value: 50 }];
+        var c7EndRewards = applyChess7ClaimEndReward(currentRole, t.params).rewards || [];
         return Promise.resolve({
           code: 0,
-          getData: function () { return { rewards: rewards }; },
+          getData: function () { return { role: currentRole, rewards: c7EndRewards, rank: 0 }; },
           rawData: { code: 0 }
-        });
+        }).then(function (r) { scheduleSave(); return r; });
       }
 
       if (currentRole && gcmd === 'chess7_recycleboardelements') {
         ensureRoleChess7Board(currentRole);
+        syncRuntimeBoardsToRole(currentRole);
         return Promise.resolve({
           code: 0,
-          getData: function () { return { items: [], indexes: [] }; },
+          getData: function () { return { role: currentRole, items: [], indexes: [] }; },
           rawData: { code: 0 }
-        });
+        }).then(function (r) { scheduleSave(); return r; });
       }
 
       // 2.2 DigTreasure (铁锹挖宝大冒险)
@@ -6022,6 +6432,8 @@
           }
           ensureRoleMasterMatch(currentRole);
           initRoleMasterMatchData(currentRole, cAid || MASTER_MATCH_AID);
+        } else if (cAid === CHESS7_AID || (gAct && gAct.typeId === 'chessBoard7')) {
+          ensureRoleChess7Board(currentRole);
         }
         return Promise.resolve({
           code: 0,

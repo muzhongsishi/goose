@@ -362,6 +362,17 @@
                 }
               });
               if (sideCells.size > 0 || (sideRb.cells && sideRb.cells.size === 0)) {
+                // 若主/副操作同步发生在客户端点击钥匙清格(mergeCellData=null)之后、cellCollect RPC 到达之前，
+                // 缓存即将被清空的钥匙元素，避免 tryCollectChess7KeyAt 读到 elementId=0 而漏发钥匙。
+                if (sideRb.cells instanceof Map && typeof isChess7KeyElement === 'function') {
+                  sideRb.cells.forEach(function (oldC, k) {
+                    var oldEid = oldC && Number(oldC.elementId || 0);
+                    var newC = sideCells.get(Number(k));
+                    if (oldEid > 0 && isChess7KeyElement(oldEid) > 0 && (!newC || Number(newC.elementId || 0) === 0)) {
+                      _chess7PendingKeyCells[targetId + ':' + k] = { eid: oldEid, ts: Date.now() };
+                    }
+                  });
+                }
                 sideRb.cells = sideCells;
               }
               if (cb.channel instanceof Map) {
@@ -3443,6 +3454,7 @@
       type: meta.boardType,
       rows: rows,
       cols: cols,
+      seed: { seed: 1, randomMap: new Map() },
       cellSize: 100,
       cells: cells,
       bag: { size: 0, extSize: 0, items: new Map() },
@@ -3478,6 +3490,9 @@
       role.boards.set(meta.boardType, existing);
       console.log('[mock-chess7] 已初始化 7日副棋盘: basicId=' + basicId + ', type=' + meta.boardType + ', boardCfgId=' + meta.boardCfgId + ', cells=' + existing.cells.size);
     } else {
+      if (!existing.seed || typeof existing.seed !== 'object') {
+        existing.seed = { seed: 1, randomMap: new Map() };
+      }
       installBoardToJSON(existing);
     }
     return existing;
@@ -3587,7 +3602,7 @@
     var act = role.globalActivity && role.globalActivity.get(aid);
     var c7 = role.chess7 && role.chess7.get(aid);
     if (!c7 || !act || !fogId) return { ok: false, error: '迷雾信息无效' };
-    var fogConf = TABLES.BoardAreaLock && (TABLES.BoardAreaLock[fogId] || TABLES.BoardAreaLock[String(fogId)]);
+    var fogConf = (TABLES.BoardAreaLock && (TABLES.BoardAreaLock[fogId] || TABLES.BoardAreaLock[String(fogId)])) || (typeof window !== 'undefined' && window.config && window.config.BoardAreaLock && window.config.BoardAreaLock.getById && window.config.BoardAreaLock.getById(fogId));
     var needKey = 1;
     var haveKey = Number(c7.progressBoardKey || 0);
     if (haveKey < needKey) {
@@ -3597,6 +3612,18 @@
     if (!(c7.fogUnlockNum instanceof Map)) c7.fogUnlockNum = new Map();
     c7.fogUnlockNum.set(fogId, (Number(c7.fogUnlockNum.get(fogId)) || 0) + 1);
     var sideBoard = ensureChess7SideBoard(role, act.content, false);
+    if (sideBoard && sideBoard.cells instanceof Map && fogConf && Array.isArray(fogConf.cells)) {
+      var cols = Number(sideBoard.cols) || 6;
+      fogConf.cells.forEach(function (coord) {
+        var parts = String(coord || '').split(':');
+        if (parts.length >= 2) {
+          var cx = Number(parts[0]), cy = Number(parts[1]);
+          var cIdx = cy * cols + cx + 1;
+          var cell = sideBoard.cells.get(cIdx);
+          if (cell) cell.state = Number(cell.state || 0) & ~8;
+        }
+      });
+    }
     var moveRows = (fogConf && Number(fogConf.moveRows)) || 0;
     console.log('[mock-chess7] 解锁副棋盘迷雾 fogId=' + fogId + ', 剩余钥匙=' + c7.progressBoardKey);
     return {
@@ -4079,9 +4106,49 @@
     return { ok: true };
   }
 
+  var _chess7PendingKeyCells = {};
+  function isChess7KeyElement(eid) {
+    if (!eid) return 0;
+    var elc = (COOK_INDEX && COOK_INDEX.elem && COOK_INDEX.elem[eid]) || (typeof window !== 'undefined' && window.config && window.config.Element && window.config.Element.getById && window.config.Element.getById(eid));
+    if (!elc) return 0;
+    var resMap = elc.getResource;
+    var keyVal = 0;
+    if (resMap && typeof resMap.get === 'function') {
+      keyVal = Number(resMap.get('ProgressBoardKey') || resMap.get('progressBoardKey') || 0);
+    } else if (resMap && (resMap.ProgressBoardKey || resMap.progressBoardKey)) {
+      keyVal = Number(resMap.ProgressBoardKey || resMap.progressBoardKey) || 0;
+    } else if (String(elc.type) === 'ProgressBoardKey') {
+      keyVal = Math.max(1, Number(elc.level) || 1);
+    }
+    return keyVal > 0 ? keyVal : 0;
+  }
+
+  function cacheChess7MoveKeys(params) {
+    if (!params) return;
+    var bId = Number(params.boardId) || 1;
+    if (bId !== 3 && bId !== 4) return;
+    var inspectCells = function (arr) {
+      if (!Array.isArray(arr)) return;
+      arr.forEach(function (cell) {
+        var eid = cell && Number(cell.elementId || 0);
+        var idx = cell && Number(cell.index || cell.serverIdx || 0);
+        if (idx > 0 && eid > 0 && isChess7KeyElement(eid) > 0) {
+          _chess7PendingKeyCells[bId + ':' + idx] = { eid: eid, ts: Date.now() };
+        }
+      });
+    };
+    inspectCells(params.cells);
+    if (Array.isArray(params.moveInformation)) {
+      params.moveInformation.forEach(function (mv) {
+        if (mv) inspectCells(mv.cells);
+      });
+    }
+  }
+
   function applyCellMove(role, params) {
     // 客户端已在本地完全执行了移动、合成与副产物计算。
     // 服务端不再重复搬动格子，直接同步客户端权威活体状态并结算任务/通行证，彻底杜绝二次位移与错乱！
+    cacheChess7MoveKeys(params);
     syncRuntimeBoardsToRole(role);
     trackWeekTaskProgress(role, 0, 1);
     addPassPoints(role, 1);
@@ -4090,8 +4157,9 @@
   }
 
   function applyMultipleCellMove(role, params) {
+    cacheChess7MoveKeys(params);
     syncRuntimeBoardsToRole(role);
-    var count = (params && Array.isArray(params.moves)) ? params.moves.length : 1;
+    var count = (params && Array.isArray(params.moveInformation)) ? params.moveInformation.length : ((params && Array.isArray(params.moves)) ? params.moves.length : 1);
     trackWeekTaskProgress(role, 0, count);
     addPassPoints(role, count);
     addEnergyPassPoints(role, count);
@@ -4135,55 +4203,84 @@
     return applyCellProduct(role, params);
   }
 
+  function readCellElemId(cell) {
+    if (!cell) return 0;
+    return Number(cell.elementId) || (cell.mergeCellData && Number(cell.mergeCellData.config && cell.mergeCellData.config.id)) || 0;
+  }
+
   function tryCollectChess7KeyAt(role, bId, cIdx, fallbackElemId) {
-    if (bId !== 3 && bId !== 4) return;
+    if ((bId !== 3 && bId !== 4) || !cIdx) return 0;
     var ob = window.o3 && window.o3.cacheBoards && window.o3.cacheBoards.get(bId);
     var rb = role.boards && role.boards.get(bId);
-    var c = (ob && ob.cells && ob.cells.get(cIdx)) || (rb && rb.cells && rb.cells.get(cIdx));
-    var eid = (c && (Number(c.elementId) || (c.mergeCellData && Number(c.mergeCellData.config && c.mergeCellData.config.id)))) || Number(fallbackElemId) || 0;
-    if (!eid) return;
-    var elc = (COOK_INDEX && COOK_INDEX.elem && COOK_INDEX.elem[eid]) || (window.config && window.config.Element && window.config.Element.getById && window.config.Element.getById(eid));
-    if (!elc) return;
-    var keyVal = 0;
-    var resMap = elc.getResource;
-    if (resMap && typeof resMap.get === 'function') {
-      keyVal = Number(resMap.get('ProgressBoardKey') || resMap.get('progressBoardKey') || 0);
-    } else if (resMap && (resMap.ProgressBoardKey || resMap.progressBoardKey)) {
-      keyVal = Number(resMap.ProgressBoardKey || resMap.progressBoardKey) || 0;
-    } else if (String(elc.type) === 'ProgressBoardKey') {
-      keyVal = Math.max(1, Number(elc.level) || 1);
+    var eid = readCellElemId(ob && ob.cells && ob.cells.get(cIdx));
+    if (!eid) eid = readCellElemId(rb && rb.cells && rb.cells.get(cIdx));
+    var cacheKey = bId + ':' + cIdx;
+    if (!eid && _chess7PendingKeyCells[cacheKey]) {
+      if (Date.now() - _chess7PendingKeyCells[cacheKey].ts < 60000) {
+        eid = _chess7PendingKeyCells[cacheKey].eid;
+      }
+      delete _chess7PendingKeyCells[cacheKey];
+    } else if (_chess7PendingKeyCells[cacheKey]) {
+      delete _chess7PendingKeyCells[cacheKey];
     }
+    if (!eid) eid = Number(fallbackElemId) || 0;
+    if (!eid) return 0;
+    var keyVal = isChess7KeyElement(eid);
     if (keyVal > 0) {
       ensureRoleChess7Board(role);
       var c7 = role.chess7 && role.chess7.get(CHESS7_AID);
       if (c7) {
         c7.progressBoardKey = (Number(c7.progressBoardKey) || 0) + keyVal;
-        console.log('[mock-chess7] 收集副棋盘钥匙 +' + keyVal + ' (eleId=' + eid + '), 当前钥匙=' + c7.progressBoardKey);
+        try {
+          if (typeof window !== 'undefined' && window.d3 && window.d3.role && window.d3.role !== role && window.d3.role.chess7 instanceof Map) {
+            var d3c7 = window.d3.role.chess7.get(CHESS7_AID);
+            if (d3c7) d3c7.progressBoardKey = c7.progressBoardKey;
+          }
+        } catch (e) {}
+        console.log('[mock-chess7] 收集副棋盘钥匙 +' + keyVal + ' (idx=' + cIdx + ', eleId=' + eid + '), 当前钥匙=' + c7.progressBoardKey);
       }
+      return keyVal;
     }
+    return 0;
   }
 
   // 资源/元素收集 (金币、体力胶囊、7日副棋盘钥匙等)
   function applyCellCollect(role, params) {
+    var collectedKeys = 0;
     try {
       var bId = Number(params && params.boardId) || 1;
       var cIdx = Number(params && params.index);
-      tryCollectChess7KeyAt(role, bId, cIdx, params && (params.elementId || params.itemId));
+      collectedKeys += tryCollectChess7KeyAt(role, bId, cIdx, params && (params.elementId || params.itemId));
     } catch (e) {}
     syncRuntimeBoardsToRole(role);
-    return { ok: true };
+    return { ok: true, collectedKeys: collectedKeys };
   }
 
   function applyMultipleCellCollect(role, params) {
+    var collectedKeys = 0;
     try {
       var bId = Number(params && params.boardId) || 1;
-      var idxs = (params && Array.isArray(params.indexes)) ? params.indexes : [];
-      idxs.forEach(function (cIdx) {
-        tryCollectChess7KeyAt(role, bId, Number(cIdx), 0);
-      });
+      if (params && Array.isArray(params.collectInformation)) {
+        params.collectInformation.forEach(function (info) {
+          if (info) collectedKeys += tryCollectChess7KeyAt(role, bId, Number(info.index), info.elementId || info.itemId);
+        });
+      }
+      if (params && Array.isArray(params.indexes)) {
+        params.indexes.forEach(function (cIdx) {
+          collectedKeys += tryCollectChess7KeyAt(role, bId, Number(cIdx), 0);
+        });
+      }
+      if (params && Array.isArray(params.cells)) {
+        params.cells.forEach(function (cell) {
+          if (cell) collectedKeys += tryCollectChess7KeyAt(role, bId, Number(cell.index), cell.elementId || cell.itemId);
+        });
+      }
+      if (params && params.index && !params.collectInformation && !params.indexes) {
+        collectedKeys += tryCollectChess7KeyAt(role, bId, Number(params.index), params.elementId || params.itemId);
+      }
     } catch (e) {}
     syncRuntimeBoardsToRole(role);
-    return { ok: true };
+    return { ok: true, collectedKeys: collectedKeys };
   }
 
   // 蜘蛛网/箱子开启
@@ -5077,10 +5174,18 @@
       }
       if (currentRole && (gcmd === 'game_cellcollect' || gcmd === 'game_multiplecellcollect')) {
         var ccRes = gcmd === 'game_multiplecellcollect' ? applyMultipleCellCollect(currentRole, t.params) : applyCellCollect(currentRole, t.params);
+        var respRole = currentRole;
+        if (ccRes && ccRes.collectedKeys > 0 && currentRole.chess7 instanceof Map && currentRole.chess7.get(CHESS7_AID)) {
+          // 返回视图副本将 fogUnlockNum 置空，避免客户端误以为本次 collect 己解锁旧迷雾而跳过后续 tryUnlockFogByKeyCollect -> chess7_fogunlock
+          var c7Live = currentRole.chess7.get(CHESS7_AID);
+          var c7RespMap = new Map();
+          c7RespMap.set(CHESS7_AID, Object.assign({}, c7Live, { fogUnlockNum: new Map() }));
+          respRole = Object.assign({}, currentRole, { chess7: c7RespMap });
+        }
         return Promise.resolve({
           code: ccRes.ok ? 0 : 1,
-          getData: function () { return { role: currentRole }; },
-          rawData: { code: ccRes.ok ? 0 : 1, role: currentRole }
+          getData: function () { return { role: respRole }; },
+          rawData: { code: ccRes.ok ? 0 : 1, role: respRole }
         }).then(function (r) { scheduleSave(); return r; });
       }
       if (currentRole && gcmd === 'game_cellopen') {
